@@ -2538,6 +2538,7 @@ object Engine {
         var claimed = 0
         var idle = 0
         var noPopup = 0
+        PakatKirim.aktifkanTangkap("KlaimVG") // titik 1: loop utama klaim
         for (round in 0 until maxRounds) {
             if (now() - serverT0 > 15 * 60_000L) throw Stop("Server ini terlalu lama (>15 menit)")
             var s = if (round == 0 && first != null) first else cap(R_PANEL)
@@ -2790,11 +2791,13 @@ object Engine {
                 if (re != null) s = re
             }
             if (panelUp(s)) {
+                PakatKirim.aktifkanTangkap("KlaimVG") // titik 2a: koin x20 via Pergi
                 tapXY(s.w * COIN_X, s.h * COIN_Y, if (visible) "koin x20" else "koin x20 (koin belum tampak emas)")
                 if (!waitOk()) {
                     // Tidak ada popup OK: belum terklaim. Ketuk ulang SEKALI selagi koin masih terlihat siap
                     val s3 = cap(R_PANEL)
                     if (panelUp(s3) && (coinGold(s3) >= GOLD_MIN || coinRed(s3) >= RED_MIN)) {
+                        PakatKirim.aktifkanTangkap("KlaimVG") // titik 2b: koin x20 ulang via Pergi
                         tapXY(s3.w * COIN_X, s3.h * COIN_Y, "koin x20 (ulang)")
                         waitOk()
                     }
@@ -2818,6 +2821,7 @@ object Engine {
             if (now() - tr > 2000L) break
         }
         if (panelUp(s)) {
+            PakatKirim.aktifkanTangkap("KlaimVG") // titik 3: koin x20 tanpa Pergi
             tapXY(s.w * COIN_X, s.h * COIN_Y, if (ready) "koin x20" else "koin x20 (titik merah belum terlihat)")
             waitOk()
         }
@@ -2867,6 +2871,7 @@ object Engine {
             log("Keuntungan Vanguard: belum waktunya klaim lagi, dilewati")
             return
         }
+        PakatKirim.aktifkanTangkap("KlaimVG") // titik 4: ketuk lencana Keuntungan Vanguard
         for (attempt in 0 until 2) {
             tapXY(s.w * BENEFIT_X, s.h * BENEFIT_Y, "lencana I (Keuntungan Vanguard)" + (if (attempt > 0) " (ulang)" else ""))
             lastActive = now()
@@ -3086,6 +3091,7 @@ object Engine {
             cancelPeti()
             return
         }
+        PakatKirim.aktifkanTangkap("KlaimVG") // titik 5: Konfirmasi verifikasi usia
         tapLine(kb, "Konfirmasi")
         lastActive = now()
         if (waitOk()) log("Verifikasi Usia selesai (Vanguard Coin 300)") else log("Verifikasi Usia: popup hasil tidak terbaca")

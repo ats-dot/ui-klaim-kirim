@@ -1128,6 +1128,7 @@ object BbcEngine {
             throw Engine.Stop("Harga di dialog bukan 500, tidak dikonfirmasi")
         }
         val kb = d.lines.firstOrNull { it.norm == "konfirmasi" } ?: d.find("konfirmasi") ?: throw Engine.Stop("Tombol Konfirmasi tidak terbaca")
+        PakatKirim.aktifkanTangkap("TopupDM") // titik 6: Konfirmasi 500 Diamond
         tapLine(kb, "Konfirmasi (500 Diamond)")
         // Hasil dibaca lewat layar, maksimal 8 detik: popup "Memperoleh Hadiah", atau diamond di bar atas sudah 1000
         // (pembelian sudah diproses walau popup hadiahnya belum muncul)
@@ -1624,6 +1625,7 @@ object BbcEngine {
             throw Engine.Stop("Dialog Beri Hadiah tidak menampilkan Beri Hadiah dan Harga 1000, tidak dikonfirmasi")
         }
         val kb = d.lines.filter { it.norm == "konfirmasi" && it.cy > d.h * 0.60f }.firstOrNull() ?: d.find("konfirmasi") ?: throw Engine.Stop("Tombol Konfirmasi hadiah tidak terbaca")
+        PakatKirim.aktifkanTangkap("KirimBBC") // titik 7: Konfirmasi kirim Yacht 1000 DM
         quickTap(kb.cx, kb.cy, "Konfirmasi (kirim Yacht)")
         val after = waitFor(5000) { !it.has("berihadiah") } ?: throw Engine.Stop("Dialog Beri Hadiah belum tertutup setelah Konfirmasi")
         log("Diamond di panel hadiah: sebelum " + (before ?: -1) + ", sesudah " + (panelDiamonds(after) ?: -1))
