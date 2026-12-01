@@ -227,7 +227,13 @@ class MainActivity : Activity() {
         if (requestCode == REQ_VPN) {
             if (resultCode == android.app.Activity.RESULT_OK) {
                 VpnManager.startVpn(this)
-                toast("VPN MLBB aktif — tekan Mulai lagi")
+                val m = pendingVpnMode.also { pendingVpnMode = -1 }
+                if (m >= 0) {
+                    toast("VPN aktif, memulai…")
+                    h.postDelayed({ begin(m) }, 700) // auto-lanjut, tidak perlu tekan lagi
+                } else {
+                    toast("VPN MLBB aktif")
+                }
             } else {
                 toast("Izin VPN ditolak — VPN diperlukan untuk menangkap paket MLBB")
             }
@@ -1012,26 +1018,30 @@ class MainActivity : Activity() {
 
     // Request code untuk izin VPN dari sistem
     private val REQ_VPN = 7701
+    private var pendingVpnMode = -1   // mode klaim/kirim yang menunggu izin VPN
 
     // Mulai proses: cek VPN aktif → nyalakan Aksesibilitas → jalankan
     private fun begin(mode: Int) {
         hideKeyboard()
         askNotif()
 
-        // VPN harus aktif sebelum klaim/kirim dimulai
-        if (!VpnManager.isRunning()) {
+        // VPN harus aktif sebelum klaim/kirim dimulai.
+        // Cek ganda: isRunning() bisa stale kalau service crash tanpa reset flag.
+        val vpnActuallyUp = VpnManager.isRunning() && MlbbVpnService.instance != null
+        if (!vpnActuallyUp) {
+            if (VpnManager.isRunning()) VpnManager.setRunning(false) // reset flag stale
             val vpnIntent = VpnManager.prepareVpn(this)
             if (vpnIntent != null) {
                 // Minta izin VPN ke pengguna terlebih dahulu
+                pendingVpnMode = mode
                 @Suppress("DEPRECATION")
                 startActivityForResult(vpnIntent, REQ_VPN)
-                toast("Aktifkan VPN dulu untuk menangkap paket MLBB")
+                toast("Aktifkan VPN untuk menangkap paket MLBB")
             } else {
-                // Izin sudah ada, langsung start
+                // Izin sudah ada, langsung start lalu retry otomatis
                 VpnManager.startVpn(this)
-                toast("VPN MLBB diaktifkan")
-                // Lanjut ke begin setelah VPN sempat start (500ms)
-                h.postDelayed({ begin(mode) }, 500)
+                toast("VPN MLBB diaktifkan, menunggu…")
+                h.postDelayed({ begin(mode) }, 700)
             }
             return
         }
