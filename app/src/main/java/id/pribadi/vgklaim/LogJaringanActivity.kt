@@ -17,14 +17,10 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * LogJaringanActivity – tampilkan log paket jaringan dari NetMon (Clone Claim).
+ * LogJaringanActivity – tampilkan log paket MLBB yang tertangkap VPN TUN.
  *
- * Menampilkan baris dari AppLog yang difilter oleh prefix [NET] dan [PakatKirim].
- * Juga ada tombol untuk:
- * - Mulai / Stop monitor jaringan
- * - Tangkap paket klaim berikutnya
- * - Kirim klaim VG via TCP inject
- * - Salin / Bagikan log
+ * Menampilkan baris dari AppLog dengan prefix [VPN] dan [PakatKirim].
+ * Paket hanya tertangkap saat VPN aktif (MlbbVpnService berjalan).
  */
 class LogJaringanActivity : Activity() {
     private lateinit var tv: TextView
@@ -39,7 +35,7 @@ class LogJaringanActivity : Activity() {
         root.orientation = LinearLayout.VERTICAL
         root.setBackgroundColor(Color.parseColor("#0D1117"))
 
-        // Status bar di atas
+        // Status bar
         tvStatus = TextView(this)
         tvStatus.setTextColor(Color.parseColor("#58A6FF"))
         tvStatus.textSize = 11f
@@ -70,23 +66,39 @@ class LogJaringanActivity : Activity() {
             return b
         }
 
-        val bMulai = tombol(bar1, "▶ Monitor") {
-            if (NetMon.aktif) {
-                NetMon.berhenti()
-                Toast.makeText(this, "Monitor dihentikan", Toast.LENGTH_SHORT).show()
+        // Tombol VPN
+        tombol(bar1, if (VpnManager.isRunning()) "⏹ VPN Off" else "▶ VPN On",
+            if (VpnManager.isRunning()) Color.parseColor("#F85149") else Color.parseColor("#3FB950")
+        ) {
+            if (VpnManager.isRunning()) {
+                VpnManager.stopVpn(this)
+                Toast.makeText(this, "VPN dimatikan", Toast.LENGTH_SHORT).show()
             } else {
-                NetMon.mulai(this)
-                Toast.makeText(this, "Monitor dimulai", Toast.LENGTH_SHORT).show()
+                val vi = VpnManager.prepareVpn(this)
+                if (vi != null) {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(vi, 7701)
+                } else {
+                    VpnManager.startVpn(this)
+                    Toast.makeText(this, "VPN MLBB aktif", Toast.LENGTH_SHORT).show()
+                }
             }
             muatLog()
         }
+
+        // Tombol Tangkap
         tombol(bar1, "⚡ Tangkap") {
-            PakatKirim.aktifkanTangkap()
+            if (!VpnManager.isRunning()) {
+                Toast.makeText(this, "Aktifkan VPN dulu", Toast.LENGTH_SHORT).show()
+                return@tombol
+            }
+            PakatKirim.aktifkanTangkap("KlaimVG")
             Toast.makeText(this, "Mode tangkap aktif – lakukan klaim VG di game", Toast.LENGTH_LONG).show()
         }
+
+        // Placeholder "Kirim VG" — akan diimplementasikan via VPN inject nantinya
         tombol(bar1, "🚀 Kirim VG", Color.parseColor("#3FB950")) {
-            PakatKirim.kirimKlaimVG()
-            Toast.makeText(this, "Paket klaim VG dikirim ke Clone Claim", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Paket tertangkap: ${if (PakatKirim.payloadTertangkap != null) "Ada ✅" else "Belum –"}", Toast.LENGTH_SHORT).show()
             muatLog()
         }
         root.addView(bar1)
@@ -100,7 +112,7 @@ class LogJaringanActivity : Activity() {
         tombol(bar2, "🔄 Segarkan") { muatLog() }
         tombol(bar2, "📋 Salin") { salin() }
         tombol(bar2, "📤 Bagikan") { bagikan() }
-        tombol(bar2, if (filterNet) "Hanya NET" else "Semua") {
+        tombol(bar2, if (filterNet) "Hanya VPN" else "Semua") {
             filterNet = !filterNet
             muatLog()
         }
@@ -125,15 +137,25 @@ class LogJaringanActivity : Activity() {
         setContentView(root)
         muatLog()
 
-        // Polling auto-refresh setiap 2 detik kalau NetMon aktif
+        // Auto-refresh setiap 2 detik kalau VPN aktif
         tv.postDelayed(object : Runnable {
             override fun run() {
                 if (!isFinishing) {
-                    if (NetMon.aktif) muatLog()
+                    if (VpnManager.isRunning()) muatLog()
                     tv.postDelayed(this, 2000)
                 }
             }
         }, 2000)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 7701 && resultCode == RESULT_OK) {
+            VpnManager.startVpn(this)
+            Toast.makeText(this, "VPN MLBB aktif", Toast.LENGTH_SHORT).show()
+            muatLog()
+        }
     }
 
     private fun muatLog() {
@@ -141,18 +163,19 @@ class LogJaringanActivity : Activity() {
             val semua = AppLog.text()
             val baris = semua.lines()
             val dipilih = if (filterNet) {
-                baris.filter { it.contains("[NET]") || it.contains("[PakatKirim]") || it.contains("[NetMon]") }
+                baris.filter {
+                    it.contains("[VPN]") || it.contains("[PakatKirim]") || it.contains("[NetMon]")
+                }
             } else baris
             val ambil = if (dipilih.size > 500) dipilih.subList(dipilih.size - 500, dipilih.size) else dipilih
             val out = ambil.joinToString("\n")
             teks = out
 
             val status = buildString {
-                append("NetMon: ")
-                append(if (NetMon.aktif) "✅ Aktif" else "⏹ Mati")
-                append("  |  Paket: ${NetMon.jumlahBaris}")
+                append("VPN: ${if (VpnManager.isRunning()) "✅ Aktif (MLBB)" else "⏹ Mati"}")
                 append("  |  Tangkap: ${if (PakatKirim.siapTangkap) "⏳" else "–"}")
-                append("  |  Template: ${if (PakatKirim.postSeqTertangkap != null) "✅" else "–"}")
+                append("  |  File: ${PakatKirim.captureFilePath().substringAfterLast("/")}")
+                append("  |  Paket: ${if (PakatKirim.payloadTertangkap != null) "✅" else "–"}")
             }
 
             runOnUiThread {
@@ -173,7 +196,7 @@ class LogJaringanActivity : Activity() {
             val i = Intent(Intent.ACTION_SEND)
             i.type = "text/plain"
             i.putExtra(Intent.EXTRA_TEXT, if (teks.length > 90_000) teks.substring(teks.length - 90_000) else teks)
-            startActivity(Intent.createChooser(i, "Bagikan log jaringan"))
+            startActivity(Intent.createChooser(i, "Bagikan log jaringan VPN MLBB"))
         } catch (e: Throwable) {
             Toast.makeText(this, "Gagal: ${e.message}", Toast.LENGTH_SHORT).show()
         }

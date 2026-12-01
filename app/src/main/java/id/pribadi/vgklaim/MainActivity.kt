@@ -90,6 +90,7 @@ class MainActivity : Activity() {
     private var tvBat: TextView? = null
     private var tvAuto: TextView? = null
     private var tvNotif: TextView? = null
+    private var tvVpn: TextView? = null
     private var izinIcon: ImageView? = null
     private var izinState = 0
     private var focusSink: View? = null
@@ -218,6 +219,19 @@ class MainActivity : Activity() {
         hideKeyboard()
         super.onPause()
         h.removeCallbacks(ticker)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VPN) {
+            if (resultCode == android.app.Activity.RESULT_OK) {
+                VpnManager.startVpn(this)
+                toast("VPN MLBB aktif — tekan Mulai lagi")
+            } else {
+                toast("Izin VPN ditolak — VPN diperlukan untuk menangkap paket MLBB")
+            }
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -786,6 +800,7 @@ class MainActivity : Activity() {
         tvBat = null
         tvAuto = null
         tvNotif = null
+        tvVpn = null
         izinIcon = null
         izinState = 0
         lastFracC = -1f
@@ -995,12 +1010,35 @@ class MainActivity : Activity() {
         return sv
     }
 
-    // Mulai proses: nyalakan Aksesibilitas otomatis bila izin sudah diberikan, lalu jalankan
+    // Request code untuk izin VPN dari sistem
+    private val REQ_VPN = 7701
+
+    // Mulai proses: cek VPN aktif → nyalakan Aksesibilitas → jalankan
     private fun begin(mode: Int) {
         hideKeyboard()
         askNotif()
+
+        // VPN harus aktif sebelum klaim/kirim dimulai
+        if (!VpnManager.isRunning()) {
+            val vpnIntent = VpnManager.prepareVpn(this)
+            if (vpnIntent != null) {
+                // Minta izin VPN ke pengguna terlebih dahulu
+                @Suppress("DEPRECATION")
+                startActivityForResult(vpnIntent, REQ_VPN)
+                toast("Aktifkan VPN dulu untuk menangkap paket MLBB")
+            } else {
+                // Izin sudah ada, langsung start
+                VpnManager.startVpn(this)
+                toast("VPN MLBB diaktifkan")
+                // Lanjut ke begin setelah VPN sempat start (500ms)
+                h.postDelayed({ begin(mode) }, 500)
+            }
+            return
+        }
+
         val changed = AutoAccess.ensure(applicationContext)
         val go = {
+            PakatKirim.aktifkanTangkap(if (mode == 1) "KirimBBC" else "KlaimVG")
             val r = if (mode == 1) Engine.start(applicationContext, 1) else Engine.start(applicationContext)
             if (r != null) toast(r)
             tick()
@@ -1369,6 +1407,29 @@ class MainActivity : Activity() {
                 }
             }
         )
+        // ---- VPN MLBB ----
+        val vpnTv = tv("", 15f, false, C_MUT)
+        tvVpn = vpnTv
+        izinBody.addView(divider())
+        izinBody.addView(
+            linkRow("VPN Tangkap MLBB", vpnTv) {
+                if (VpnManager.isRunning()) {
+                    VpnManager.stopVpn(this)
+                    toast("VPN dimatikan")
+                } else {
+                    val vpnIntent = VpnManager.prepareVpn(this)
+                    if (vpnIntent != null) {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(vpnIntent, REQ_VPN)
+                    } else {
+                        VpnManager.startVpn(this)
+                        toast("VPN MLBB aktif")
+                    }
+                }
+                tick()
+            }
+        )
+
         var izinOpen = !izinOk()
         izinBody.visibility = if (izinOpen) View.VISIBLE else View.GONE
         izinChev.rotation = if (izinOpen) 180f else 0f
@@ -1909,6 +1970,12 @@ class MainActivity : Activity() {
         if (bt != null) {
             bt.text = if (batOk) "Tanpa batasan" else "Belum diatur"
             bt.setTextColor(if (batOk) C_ACC else C_MUT)
+        }
+        val vt = tvVpn
+        if (vt != null) {
+            val vpnOn = VpnManager.isRunning()
+            vt.text = if (vpnOn) "Aktif (MLBB)" else "Belum aktif"
+            vt.setTextColor(if (vpnOn) C_ACC else C_MUT)
         }
 
         // Ringkasan Izin: centang lembut kalau beres, tanda seru kalau ada yang kurang
