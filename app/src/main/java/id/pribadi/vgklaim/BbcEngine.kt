@@ -235,6 +235,7 @@ object BbcEngine {
 
         Engine.status = "Membuka game"
         log("Mulai kirim BBC. Game: " + Engine.gamePkg)
+        PakatKirim.aktifkanTangkap("BukaML") // titik 0: buka ML sampai lobby (BBC)
         Engine.launch()
         Engine.sleepS(6.0)
         Engine.awaitLobby(240)

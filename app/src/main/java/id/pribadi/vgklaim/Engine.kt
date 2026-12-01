@@ -3744,6 +3744,7 @@ object Engine {
 
         status = "Membuka game"
         log("Mulai klaim otomatis. Game: " + gamePkg)
+        PakatKirim.aktifkanTangkap("BukaML") // titik 0: buka ML sampai lobby
         launch()
         sleepS(6.0)
         awaitLobby(240)
