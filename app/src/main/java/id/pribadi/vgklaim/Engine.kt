@@ -3492,10 +3492,12 @@ object Engine {
                 prof = s
                 break
             }
-            if (!isLobby(s) || eventOpen(s)) {
+            if (!isLobby(s)) {
                 popups(s)
                 continue
             }
+            // isLobby=true: tetap tapAvatar walau eventOpen() juga true
+            // (bisa tooltip "Pembaruan Fitur..." di lobby, bukan panel Event sungguhan)
             if (darkPopupX(s)) continue
             tapAvatar(s, avatarFails >= 1 && Matcher.has("avatar"))
             var p = cap(R_PROFIL)

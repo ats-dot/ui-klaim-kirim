@@ -113,12 +113,19 @@ object PakatKirim {
     private fun bukaFile() {
         try {
             tutupFile()
-            val dir = java.io.File(
-                android.os.Environment.getExternalStoragePublicDirectory(
-                    android.os.Environment.DIRECTORY_DOWNLOADS
-                ),
-                SAVE_DIR
-            )
+            // Android 10+ (API 29+): getExternalFilesDir tidak butuh permission apapun.
+            // Android ≤9: pakai public Downloads (WRITE_EXTERNAL_STORAGE sudah ada di manifest maxSdk=28).
+            val appCtx = Engine.app
+            val dir = if (appCtx != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                java.io.File(appCtx.getExternalFilesDir(null), SAVE_DIR)
+            } else {
+                java.io.File(
+                    android.os.Environment.getExternalStoragePublicDirectory(
+                        android.os.Environment.DIRECTORY_DOWNLOADS
+                    ),
+                    SAVE_DIR
+                )
+            }
             dir.mkdirs()
             val ts = java.text.SimpleDateFormat(
                 "yyyyMMdd_HHmmss", java.util.Locale.getDefault()
