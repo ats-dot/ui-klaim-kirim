@@ -1,6 +1,6 @@
 package id.pribadi.vgklaim
 
-/**
+/*
  * PakatKirim – logging dan analisis paket MLBB yang tertangkap VPN TUN.
  *
  * Paket dibaca oleh MlbbTcpSession, lalu diteruskan ke sini via logCapture().

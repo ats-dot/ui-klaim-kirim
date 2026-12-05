@@ -185,9 +185,7 @@ class MlbbVpnService : VpnService() {
         super.onDestroy()
     }
 
-    // expose protect() untuk MlbbTcpSession
-    fun protect(socket: java.net.Socket): Boolean =
-        protect(socket.fileDescriptor.fd)
+    // VpnService.protect(Socket) sudah tersedia dari superclass — tidak perlu override
 
     // ----------------------------------------------------------------
     private fun getU16(b: ByteArray, o: Int) =
