@@ -181,21 +181,27 @@ object InjectionEngine {
                     continue
                 }
 
-                val available = effectiveLen - offset - 4
-                if (available < zstdLen) {
-                    // TCP fragment: data belum lengkap — buffer sisa dan tunggu packet berikutnya
-                    AppLog.add("[INJ] ZstdBlk fragment: need=$zstdLen have=$available, buffering ${effectiveLen - offset}B")
+                // v25 fix: zstdLen dari 3-byte MLBB prefix adalah ukuran DECOMPRESSED,
+                // bukan ukuran compressed. Gunakan zstdFrameCompressedSize() untuk mencari
+                // ukuran frame compressed yang sebenarnya dari header Zstd frame.
+                // Dulu: available < zstdLen → over-buffer, lalu srcLen salah → "Src size is incorrect"
+                val srcOffset   = offset + 4
+                val srcAvail    = effectiveLen - srcOffset
+                val actualFrameSize = zstdFrameCompressedSize(effective, srcOffset, srcAvail)
+                if (actualFrameSize < 0) {
+                    // Frame tidak lengkap atau parse error → buffer dan tunggu packet berikutnya
+                    AppLog.add("[INJ] ZstdBlk fragment: dstHint=$zstdLen have=$srcAvail, buffering ${effectiveLen - offset}B")
                     zstdReassemblyBuf = effective.copyOfRange(offset, effectiveLen)
                     break
                 }
 
-                // Data lengkap — decompress dengan buffer-growing loop
+                // Frame lengkap — decompress dengan buffer-growing loop
                 // v16.2 fix: decompressByteArray() di beberapa versi luben-zstd THROW ZstdException
                 //            bukan return error code → wajib catch, bukan cuma cek Zstd.isError().
-                //   "Src size is incorrect"       → data corrupt/fragmentasi salah → skip block
                 //   "Destination buffer too small" → buffer estimate kecil → double & retry
-                val compressed = effective.copyOfRange(offset + 4, offset + 4 + zstdLen)
-                var dstSize = maxOf(compressed.size * 4, 4096)
+                // (Src size is incorrect sudah tidak mungkin karena kita pakai actualFrameSize)
+                val compressed = effective.copyOfRange(srcOffset, srcOffset + actualFrameSize)
+                var dstSize = maxOf(zstdLen, 4096)  // zstdLen = decompressed size hint
                 var decompressed: ByteArray? = null
                 var decompError: String? = null
                 while (dstSize <= 32_000_000) {
@@ -220,13 +226,13 @@ object InjectionEngine {
                     }
                 }
                 if (decompressed != null) {
-                    AppLog.add("[INJ] ZstdBlk decomp offset=$offset compLen=$zstdLen decompLen=${decompressed.size}")
+                    AppLog.add("[INJ] ZstdBlk decomp offset=$offset compLen=$actualFrameSize dstHint=$zstdLen decompLen=${decompressed.size}")
                     parseFrames(decompressed, decompressed.size)
                 } else {
                     val errMsg = decompError ?: "exceeded 32MB (last dstSize=${dstSize / 1_000_000}MB)"
-                    AppLog.add("[INJ] ZstdBlk decomp ERROR offset=$offset len=$zstdLen: $errMsg")
+                    AppLog.add("[INJ] ZstdBlk decomp ERROR offset=$offset compLen=$actualFrameSize dstHint=$zstdLen: $errMsg")
                 }
-                offset += 4 + zstdLen
+                offset += 4 + actualFrameSize
                 continue
             }
 
@@ -254,6 +260,98 @@ object InjectionEngine {
             checkKlaimOpcode(opInt, effective, offset, frameLen)
             offset += frameLen
         }
+    }
+
+    /**
+     * Scan buffer untuk menemukan ukuran frame Zstd yang ter-compress secara aktual.
+     *
+     * Format MLBB S→C: [0x10][3B: decompressedSize BE][Zstd frame: 28 B5 2F FD + data...]
+     * Field 3B adalah ukuran DECOMPRESSED, bukan compressed.
+     * Fungsi ini mem-parse header Zstd untuk menemukan ukuran compressed yang sebenarnya.
+     *
+     * @param data   buffer sumber
+     * @param srcOffset offset ke byte pertama Zstd magic (0x28 0xB5 0x2F 0xFD)
+     * @param srcLen jumlah byte tersedia dari srcOffset
+     * @return ukuran frame compressed dalam byte (termasuk magic), atau -1 jika data
+     *         tidak cukup / bukan frame Zstd yang valid
+     */
+    private fun zstdFrameCompressedSize(data: ByteArray, srcOffset: Int, srcLen: Int): Int {
+        if (srcLen < 10) return -1
+        var pos = srcOffset
+        val end = srcOffset + srcLen
+
+        // Verifikasi Zstd magic (little-endian 0xFD2FB528 → bytes: 28 B5 2F FD)
+        if (pos + 4 > end) return -1
+        if (data[pos]   != 0x28.toByte() || data[pos+1] != 0xB5.toByte() ||
+            data[pos+2] != 0x2F.toByte() || data[pos+3] != 0xFD.toByte()) return -1
+        pos += 4
+
+        // Frame Header Descriptor (FHD)
+        if (pos >= end) return -1
+        val fhd         = data[pos++].toUByte().toInt()
+        val fcsFlag     = (fhd shr 6) and 0x3   // Frame Content Size presence flag
+        val singleSeg   = (fhd and 0x20) != 0   // Single_Segment_flag
+        val hasChecksum = (fhd and 0x04) != 0   // Content_Checksum_flag
+        val dictIdFlag  = fhd and 0x3            // Dictionary_ID_flag
+
+        // Window_Descriptor (1 byte) — tidak ada jika Single_Segment_flag = 1
+        if (!singleSeg) { if (pos >= end) return -1; pos++ }
+
+        // Dictionary_ID (0, 1, 2, atau 4 byte tergantung dictIdFlag)
+        val dictIdSize = when (dictIdFlag) { 1 -> 1; 2 -> 2; 3 -> 4; else -> 0 }
+        if (pos + dictIdSize > end) return -1
+        pos += dictIdSize
+
+        // Frame_Content_Size (0, 1, 2, 4, atau 8 byte tergantung fcsFlag + singleSeg)
+        val fcsSize = when (fcsFlag) {
+            0    -> if (singleSeg) 1 else 0
+            1    -> 2
+            2    -> 4
+            else -> 8
+        }
+        if (pos + fcsSize > end) return -1
+        pos += fcsSize
+
+        // Scan blok-blok data hingga menemukan Last_Block = 1
+        // Setiap block header: 3 byte
+        //   bit 0        = Last_Block
+        //   bit 2-1      = Block_Type (0=Raw, 1=RLE, 2=Compressed, 3=Reserved)
+        //   bit 23-3     = Block_Size
+        while (true) {
+            if (pos + 3 > end) return -1   // tidak cukup untuk block header
+            val bh = (data[pos].toUByte().toInt()) or
+                     (data[pos+1].toUByte().toInt() shl 8) or
+                     (data[pos+2].toUByte().toInt() shl 16)
+            val lastBlock = bh and 1
+            val blockType = (bh shr 1) and 3
+            val blockSize = bh ushr 3
+            pos += 3
+
+            when (blockType) {
+                0 -> { // Raw_Block: blockSize byte verbatim
+                    if (pos + blockSize > end) return -1
+                    pos += blockSize
+                }
+                1 -> { // RLE_Block: 1 byte payload (decoded = blockSize bytes)
+                    if (pos >= end) return -1
+                    pos += 1
+                }
+                2 -> { // Compressed_Block: blockSize byte Huffman/etc
+                    if (pos + blockSize > end) return -1
+                    pos += blockSize
+                }
+                else -> return -1  // Reserved → frame tidak valid
+            }
+            if (lastBlock != 0) break
+        }
+
+        // Content Checksum (4 byte, opsional)
+        if (hasChecksum) {
+            if (pos + 4 > end) return -1
+            pos += 4
+        }
+
+        return pos - srcOffset   // ukuran frame compressed yang sebenarnya
     }
 
     /**
