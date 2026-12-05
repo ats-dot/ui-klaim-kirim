@@ -1,26 +1,38 @@
 name: Build APK
+
 on:
   push:
-    branches: [main]
+    branches: [ main ]
   workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - name: Ekstrak zip
-        run: unzip -q claim-vg-otomatis-update.zip
-      - uses: actions/setup-java@v4
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+
       - name: Build debug APK
-        working-directory: claim-vg-otomatis-main
         run: gradle assembleDebug --no-daemon --stacktrace
-      - uses: actions/upload-artifact@v4
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: VGKlaim-debug
-          path: claim-vg-otomatis-main/app/build/outputs/apk/debug/*.apk
+          name: VGKlaim-v24-debug
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 7

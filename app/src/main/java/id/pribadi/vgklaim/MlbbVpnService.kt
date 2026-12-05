@@ -9,8 +9,10 @@ import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class MlbbVpnService : VpnService() {
 
@@ -23,6 +25,10 @@ class MlbbVpnService : VpnService() {
         private const val MTU      = 32767
 
         @Volatile var instance: MlbbVpnService? = null
+
+        // v22: Pre-connect socket — diisi saat sesi auth selesai, dipakai sesi game berikutnya
+        val pendingGameSocket  = AtomicReference<Socket?>(null)
+        val preConnectPending  = AtomicBoolean(false)
     }
 
     private var tun: ParcelFileDescriptor? = null

@@ -39,4 +39,5 @@ android {
 dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.android.gms:play-services-tasks:18.2.0")
+    implementation("com.github.luben:zstd-jni:1.5.5-11@aar")
 }
