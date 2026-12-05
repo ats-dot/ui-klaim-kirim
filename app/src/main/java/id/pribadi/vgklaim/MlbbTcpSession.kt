@@ -1,298 +1,610 @@
-// MlbbTcpSession.kt — Proxy TCP satu koneksi MLBB port 10003
-// v21: Forward FIN klien ke server via shutdownOutput()
-// v22: Pre-connect pendingGameSocket (0ms handshake untuk sesi game setelah auth)
-// v23: Isolasi error Zstd dari network loop — InjectionEngine.processServerPacket
-//      dipanggil di try-catch terpisah agar ZstdException tidak matikan sesi
-
 package id.pribadi.vgklaim
 
-import java.io.FileOutputStream
+import android.net.VpnService
+import android.util.Log
+import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
+/*
+ * User-space TCP session for one MLBB → game-server connection.
+ *
+ * The VPN TUN loop hands raw IP/TCP packets here.  We:
+ *   1. Run the TCP handshake with MLBB (forge SYN-ACK etc. via TUN writes).
+ *   2. Maintain a real (protected) Socket to the actual game server.
+ *   3. Bidirectionally proxy the byte streams.
+ *   4. Track the MLBB application-level SEQ (byte[10]) so inject() uses
+ *      the correct next value and patches the following real packet.
+ *
+ * Threading:
+ *   - onPacket() is called from the TUN-reader thread.  It must NOT block.
+ *   - server→MLBB forwarding runs on its own daemon thread.
+ *   - inject() can be called from any thread.
+ */
 class MlbbTcpSession(
-    private val svc: MlbbVpnService,
-    private val tunOut: FileOutputStream,
-    private val clientIp: Int,
-    private val clientPort: Int,
-    private val serverIp: Int,
-    private val serverPort: Int,
-    private val clientInitSeq: Long            // SEQ dari paket SYN klien
+    val mlbbIp: Int,
+    val mlbbPort: Int,
+    val serverIp: Int,
+    val serverPort: Int,
+    /** true → track MLBB appSeq & support inject(); false → plain TCP pass-through */
+    val gamePortOnly: Boolean = true,
+    private val writeToTun: (ByteArray) -> Unit,
+    private val vpnService: VpnService,
+    private val onClosed: () -> Unit
 ) {
-    // Seq kita (sisi server) — seed dari waktu agar tidak bentrok
-    private var mySeq: Long = (System.currentTimeMillis() and 0xFFFFFFFFL)
-    // Ack yang akan kita kirim balik ke klien
-    @Volatile private var myAck: Long = 0L
+    companion object {
+        private const val TAG = "MlbbSession"
+        // Max sane MLBB game-protocol packet length (heuristic)
+        private const val MAX_MLBB_PKT = 4096
+    }
 
-    private var realSocket: Socket? = null
-    private var realIn: InputStream? = null
-    private val closed = AtomicBoolean(false)
+    // ─── TCP state machine ────────────────────────────────────────────────
 
-    // ----------------------------------------------------------------
-    // Handshake: tangani SYN → hubungkan ke server → kirim SYN-ACK
-    // v22: pakai pendingGameSocket jika tersedia (0ms handshake)
-    // ----------------------------------------------------------------
-    fun handleSyn() {
-        try {
-            val dstAddr = InetAddress.getByAddress(intToBytes(serverIp))
+    private enum class State { SYN_RCVD, ESTABLISHED, FIN_WAIT, CLOSED }
 
-            // v22: cek apakah ada socket pre-connected yang siap dipakai
-            val pending = MlbbVpnService.pendingGameSocket.getAndSet(null)
-            val sock = if (pending != null && !pending.isClosed && pending.isConnected) {
-                AppLog.add("[VPN] ✓ Pakai pending socket (port ${pending.localPort})")
-                pending
-            } else {
-                pending?.runCatching { close() }   // buang jika sudah stale
-                val s = Socket()
-                svc.protect(s)
-                s.connect(InetSocketAddress(dstAddr, serverPort), 10_000)
-                s
+    @Volatile private var state = State.SYN_RCVD
+
+    // Sequence numbers (32-bit wrapping, stored as Long to avoid sign issues)
+    private var ourSeq  = (System.nanoTime() and 0xFFFFFFFFL)   // our ISN
+    private var mlbbNextSeq = 0L  // next byte we expect from MLBB (cumulative ACK)
+
+    // ─── Application-level SEQ tracking ──────────────────────────────────
+
+    // Last MLBB-protocol appSeq (byte[10]) seen from MLBB's stream.
+    private val lastAppSeq = AtomicInteger(-1)
+
+    // After inject(): increment the NEXT outgoing real packet's byte[10] by 1
+    // so the server never sees two packets with the same appSeq.
+    // Jumlah seq yang perlu di-bump pada paket real MLBB berikutnya.
+    // 0 = tidak ada bump. Bertambah 1 tiap inject/injectRaw dilakukan.
+    @Volatile private var pendingSeqBump = 0
+
+    // ─── Upstream socket to real game server ──────────────────────────────
+
+    @Volatile private var serverSocket: Socket? = null
+    @Volatile private var serverOut: OutputStream? = null
+    @Volatile private var serverIn: InputStream? = null
+
+    // ─── Closed flag ──────────────────────────────────────────────────────
+
+    @Volatile private var closed = false
+
+    // ─── Token capture / data intercept callbacks ─────────────────────────
+
+    /** Invoked once per session when 924E session token is captured. */
+    @Volatile var onSessionToken: ((token: ByteArray, serverIp: String) -> Unit)? = null
+
+    /** Invoked for every data chunk received from server on a game-port session. */
+    @Volatile var onServerData: ((data: ByteArray) -> Unit)? = null
+
+    // ─── Stream buffer untuk 924E detection (mengatasi TCP fragmentation) ─
+    // 924E packet bisa terpotong di dua input.read() — akumulasi stream supaya
+    // scanner bisa menemukan opcode + body meskipun datang di chunk berbeda.
+    private val srvBuf = java.io.ByteArrayOutputStream(32768)
+    @Volatile private var found924E = false
+    @Volatile private var srvFirstDump = false  // sudah dump hex pertama?
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Public API
+    // ─────────────────────────────────────────────────────────────────────
+
+    fun isEstablished() = state == State.ESTABLISHED
+
+    /**
+     * Called by the TUN loop for every IP/TCP packet addressed to this session.
+     * Must return quickly (no blocking I/O).
+     */
+    fun onPacket(pkt: ByteArray, len: Int) {
+        if (closed) return
+        with(IpTcpPacket) {
+            when {
+                isRst(pkt)                                   -> { close("RST dari MLBB"); return }
+                isSyn(pkt) && !isAck(pkt)
+                        && state == State.SYN_RCVD           -> handleSyn(pkt)
+                // 3-way ACK — no payload, just complete handshake
+                isAck(pkt) && !isPsh(pkt)
+                        && state == State.SYN_RCVD           -> handleHandshakeAck()
+                // Data (PSH+ACK or ACK with payload) while established
+                state == State.ESTABLISHED
+                        && payloadLen(pkt, len) > 0          -> handleData(pkt, len)
+                // Pure ACK while established (server ACK received by MLBB): ignore
+                isAck(pkt) && state == State.ESTABLISHED     -> { /* ack, skip */ }
+                isFin(pkt) && state == State.ESTABLISHED     -> handleFin(pkt)
             }
-
-            realSocket = sock
-            realIn = sock.getInputStream()
-
-            // Daftarkan output stream ke InjectionEngine untuk inject C→S
-            InjectionEngine.setActiveOutput(sock.getOutputStream())
-
-            // SYN-ACK: ack = clientInitSeq + 1
-            myAck = inc32(clientInitSeq)
-            sendTcp(FLAG_SYN or FLAG_ACK, mySeq, myAck, null)
-            mySeq = inc32(mySeq)
-
-            // Thread baca dari server MLBB → kirim ke klien via TUN
-            Thread({ serverReadLoop() }, "mlbb-s2c-$clientPort").apply {
-                isDaemon = true; start()
-            }
-
-            AppLog.add("[VPN] Sesi TCP $clientPort→${intToIp(serverIp)}:$serverPort terbuka")
-        } catch (e: Exception) {
-            AppLog.add("[VPN] Gagal konek server: ${e.message}")
-            close()
         }
     }
 
-    // ----------------------------------------------------------------
-    // Data dari klien (C→S): teruskan ke server MLBB asli + log
-    // v23: InjectionEngine.processClientPacket di try-catch terpisah
-    // ----------------------------------------------------------------
-    fun handleData(payload: ByteArray, seqNum: Long) {
-        if (closed.get() || payload.isEmpty()) return
-        try {
-            if (PakatKirim.siapTangkap) {
-                try { PakatKirim.logCapture("C→S", payload) } catch (_: Exception) {}
-            }
-            // v23: parse opcode terpisah dari error network
-            try { InjectionEngine.processClientPacket(payload) } catch (_: Exception) {}
+    /**
+     * Inject a raw MLBB-protocol packet (from MlbbPacketCrafter) into the
+     * MLBB→Server direction.  byte[10] (appSeq) is patched here with the
+     * correct next value.
+     *
+     * Returns false if the session is not yet established.
+     */
+    fun inject(pkt: ByteArray): Boolean {
+        if (state != State.ESTABLISHED) return false
+        val out = serverOut ?: return false
 
-            realSocket?.getOutputStream()?.also { it.write(payload); it.flush() }
-            myAck = addLen32(seqNum, payload.size)
-            sendTcp(FLAG_ACK, mySeq, myAck, null)
-        } catch (e: Exception) {
-            if (!closed.get()) AppLog.add("[VPN] data C→S error: ${e.message}")
-            close()
+        val cur = lastAppSeq.get()
+        val next = if (cur < 0) 0x01 else (cur + 1) and 0xFF
+
+        val patched = pkt.copyOf()
+        patched[10] = next.toByte()
+
+        return try {
+            synchronized(out) { out.write(patched) }
+            pendingSeqBump += 1   // next real MLBB packet will get +1 bump
+            Log.i(TAG, "Injected ${patched.size}B appSeq=$next port=$mlbbPort")
+            true
+        } catch (e: IOException) {
+            Log.e(TAG, "inject write failed: $e")
+            close("inject IOException: $e")
+            false
         }
     }
 
-    // ----------------------------------------------------------------
-    // FIN dari klien
-    // v21: Forward FIN ke server asli via shutdownOutput() (half-close)
-    // ----------------------------------------------------------------
-    fun handleFin(seqNum: Long) {
-        if (closed.get()) return
-        // v21: kirim FIN ke server asli agar server tahu klien selesai kirim
-        try { realSocket?.shutdownOutput() } catch (_: Exception) {}
-        try {
-            myAck = inc32(seqNum)
-            sendTcp(FLAG_FIN or FLAG_ACK, mySeq, myAck, null)
-        } catch (_: Exception) {}
-        close()
+    /**
+     * Inject paket MLBB langsung tanpa patch appSeq byte[10].
+     * Pakai ini kalau seq sudah di-embed manual di body (mis. klaim paket 2-byte seq).
+     * Tiap call menambah pendingSeqBump sehingga paket real MLBB berikutnya naik 1.
+     */
+    fun injectRaw(pkt: ByteArray): Boolean {
+        if (state != State.ESTABLISHED) return false
+        val out = serverOut ?: return false
+        return try {
+            synchronized(out) { out.write(pkt) }
+            pendingSeqBump += 1
+            Log.i(TAG, "injectRaw ${pkt.size}B port=$mlbbPort (pendingBump=$pendingSeqBump)")
+            true
+        } catch (e: IOException) {
+            Log.e(TAG, "injectRaw write failed: $e")
+            close("injectRaw IOException: $e")
+            false
+        }
     }
 
-    // ----------------------------------------------------------------
-    // Loop baca data dari server MLBB → teruskan ke klien via TUN
-    // v22: trigger pre-connect saat server tutup (EOF)
-    // v23: InjectionEngine.processServerPacket di try-catch terpisah
-    // ----------------------------------------------------------------
-    private fun serverReadLoop() {
-        val buf = ByteArray(32_768)
-        try {
-            val inp = realIn ?: return
-            while (!closed.get()) {
-                val len = inp.read(buf)
-                if (len <= 0) break
-                val data = buf.copyOf(len)
+    // ─────────────────────────────────────────────────────────────────────
+    // TCP handlers
+    // ─────────────────────────────────────────────────────────────────────
 
-                if (PakatKirim.siapTangkap) {
-                    try { PakatKirim.logCapture("S→C", data) } catch (_: Exception) {}
+    private fun handleSyn(pkt: ByteArray) {
+        val clientIsn = IpTcpPacket.tcpSeq(pkt)
+        mlbbNextSeq = (clientIsn + 1) and 0xFFFFFFFFL
+
+        // Connect to real game server on a separate thread so we don't
+        // block the TUN loop.  MLBB's kernel will retransmit SYN if we're
+        // slow; we respond only after the upstream connection is ready.
+        thread(name = "mlbb-connect-$mlbbPort", isDaemon = true) {
+            connectToServer()
+        }
+    }
+
+    private fun connectToServer() {
+        try {
+            // v22: sesi game-port coba pakai pre-connected socket dulu (hindari TIME_WAIT).
+            // Pre-connect dibuat di serverReadLoop() auth session saat server tutup koneksi.
+            val preConSvc = if (gamePortOnly) vpnService as? MlbbVpnService else null
+
+            val sock: Socket
+            val preSock = preConSvc?.pendingGameSocket?.getAndSet(null)
+                ?.takeIf { it.isConnected && !it.isClosed }
+
+            sock = when {
+                preSock != null -> {
+                    // Pre-connect sudah siap — langsung pakai, skip handshake baru
+                    AppLog.add("[VPN] ✅ Pre-connect dipakai langsung localPort=${preSock.localPort} port=$mlbbPort")
+                    preSock
                 }
-
-                // v23: isolasi error InjectionEngine dari loop network utama
-                try { InjectionEngine.processServerPacket(data) } catch (_: Exception) {}
-
-                sendTcp(FLAG_PSH or FLAG_ACK, mySeq, myAck, data)
-                mySeq = addLen32(mySeq, len)
+                preConSvc != null -> {
+                    // Poll hanya kalau pre-connect memang sedang jalan (flag=true),
+                    // supaya sesi auth pertama (yang tidak punya pre-connect) langsung
+                    // connect normal tanpa buang waktu 1500ms.
+                    val isPending = preConSvc.preConnectPending.get()
+                    if (!isPending) {
+                        // Tidak ada pre-connect in-flight → koneksi normal langsung
+                        AppLog.add("[VPN] Tidak ada pre-connect pending → normal connect port=$mlbbPort")
+                        val s = Socket()
+                        vpnService.protect(s)
+                        s.connect(InetSocketAddress(InetAddress.getByName(IpTcpPacket.intToIp(serverIp)), serverPort), 8_000)
+                        s
+                    } else {
+                        // Pre-connect sedang jalan — poll sampai ready atau flag clear (gagal)
+                        var waited = 0
+                        var candidate: Socket? = null
+                        while (waited < 1_500 && !closed) {
+                            Thread.sleep(10)
+                            waited += 10
+                            candidate = preConSvc.pendingGameSocket.getAndSet(null)
+                                ?.takeIf { it.isConnected && !it.isClosed }
+                            if (candidate != null) break
+                            // Kalau flag sudah false (pre-connect selesai/gagal), ambil socket terakhir
+                            if (!preConSvc.preConnectPending.get()) {
+                                candidate = preConSvc.pendingGameSocket.getAndSet(null)
+                                    ?.takeIf { it.isConnected && !it.isClosed }
+                                break
+                            }
+                        }
+                        if (candidate != null) {
+                            AppLog.add("[VPN] ✅ Pre-connect dipakai setelah ${waited}ms localPort=${candidate.localPort} port=$mlbbPort")
+                            candidate
+                        } else {
+                            // Pre-connect gagal/timeout → fallback normal connect
+                            AppLog.add("[VPN] ⚠️ Pre-connect gagal/timeout ${waited}ms — fallback normal connect port=$mlbbPort")
+                            val s = Socket()
+                            vpnService.protect(s)
+                            s.connect(InetSocketAddress(InetAddress.getByName(IpTcpPacket.intToIp(serverIp)), serverPort), 8_000)
+                            s
+                        }
+                    }
+                }
+                else -> {
+                    // Bukan game-port session (auth/BBC) — koneksi normal
+                    val s = Socket()
+                    vpnService.protect(s)
+                    s.connect(InetSocketAddress(InetAddress.getByName(IpTcpPacket.intToIp(serverIp)), serverPort), 8_000)
+                    s
+                }
             }
-        } catch (e: Exception) {
-            if (!closed.get()) AppLog.add("[VPN] data S→C error: ${e.message}")
-        }
 
-        // Server tutup koneksi (EOF)
-        if (!closed.get()) {
-            try { sendTcp(FLAG_FIN or FLAG_ACK, mySeq, myAck, null) } catch (_: Exception) {}
-            // v22: pre-connect untuk sesi berikutnya (bypass TIME_WAIT 60s)
-            triggerPreConnect()
-            close()
+            serverSocket = sock
+            serverOut = sock.getOutputStream()
+            serverIn  = sock.getInputStream()
+            PakatKirim.logServerInfo(IpTcpPacket.intToIp(serverIp), serverPort)
+
+            // Send SYN-ACK to MLBB
+            val synAck = IpTcpPacket.craft(
+                srcIp = serverIp, srcPort = serverPort,
+                dstIp = mlbbIp,   dstPort = mlbbPort,
+                seq = ourSeq, ack = mlbbNextSeq,
+                flags = 0x12,   // SYN+ACK
+                mssOpt = true
+            )
+            ourSeq = (ourSeq + 1) and 0xFFFFFFFFL
+            writeToTun(synAck)
+            Log.d(TAG, "SYN-ACK sent port=$mlbbPort server=${IpTcpPacket.intToIp(serverIp)}")
+
+            // Start server-read thread
+            thread(name = "mlbb-srvread-$mlbbPort", isDaemon = true) { serverReadLoop() }
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Connect to server failed: $e")
+            AppLog.add("[VPN] Gagal konek ke server port=$mlbbPort: $e")
+            sendRst()
+            close("connectToServer gagal: $e")
         }
     }
 
-    // ----------------------------------------------------------------
-    // v22: Pre-connect background ke server yang sama
-    // Simpan di pendingGameSocket untuk dipakai sesi berikutnya
-    // ----------------------------------------------------------------
-    private fun triggerPreConnect() {
-        if (MlbbVpnService.preConnectPending.getAndSet(true)) return  // sudah ada
-        val dstAddr = try {
-            InetAddress.getByAddress(intToBytes(serverIp))
-        } catch (_: Exception) {
-            MlbbVpnService.preConnectPending.set(false)
+    private fun handleHandshakeAck() {
+        state = State.ESTABLISHED
+        Log.i(TAG, "ESTABLISHED port=$mlbbPort server:$serverPort game=$gamePortOnly")
+        // v20: include serverPort so log bisa bedain port 10003 (game) vs 10200 (auth)
+        val tag = if (gamePortOnly) "🎮 siap inject" else "auth/other"
+        AppLog.add("[VPN] Sesi ESTABLISHED port=$mlbbPort → server:$serverPort [$tag]")
+    }
+
+    private fun handleData(pkt: ByteArray, len: Int) {
+        val payload = IpTcpPacket.payload(pkt, len)
+        mlbbNextSeq = (IpTcpPacket.tcpSeq(pkt) + payload.size) and 0xFFFFFFFFL
+
+        // Transition to ESTABLISHED if we're still in SYN_RCVD
+        // (data arrived before the pure ACK — that's fine)
+        if (state == State.SYN_RCVD && serverOut != null) {
+            state = State.ESTABLISHED
+            Log.i(TAG, "ESTABLISHED (data-first) port=$mlbbPort server:$serverPort game=$gamePortOnly")
+            val tag = if (gamePortOnly) "🎮 siap inject" else "auth/other"
+            AppLog.add("[VPN] Sesi ESTABLISHED (data-first) port=$mlbbPort → server:$serverPort [$tag]")
+        }
+
+        // ACK the data
+        sendAck()
+
+        // Capture C→S — logCapture() cek isCapturing() internal (termasuk grace period)
+        PakatKirim.logCapture("C→S", payload)
+
+        // Parse / optionally patch application-level SEQ, then forward
+        val patched = if (gamePortOnly) trackAndPatch(payload) else payload
+
+        // Vektor B: injection Receiver ID di packet BBC Gift Send (op=70009b5e)
+        // InjectionEngine.processClientPacket() scan opcode — kalau bukan target, return as-is
+        val forward = if (gamePortOnly) {
+            InjectionEngine.processClientPacket(patched, patched.size)
+        } else {
+            patched
+        }
+
+        try {
+            val out = serverOut ?: return
+
+            synchronized(out) { out.write(forward) }
+
+        } catch (e: IOException) {
+            Log.e(TAG, "Forward to server failed: $e")
+            close("handleData forward failed: $e")
+        }
+    }
+
+    private fun handleFin(pkt: ByteArray) {
+        state = State.FIN_WAIT
+        mlbbNextSeq = (mlbbNextSeq + 1) and 0xFFFFFFFFL
+        sendAck()
+        // Send our FIN+ACK
+        val fin = IpTcpPacket.craft(
+            srcIp = serverIp, srcPort = serverPort,
+            dstIp = mlbbIp,   dstPort = mlbbPort,
+            seq = ourSeq, ack = mlbbNextSeq,
+            flags = 0x11   // FIN+ACK
+        )
+        ourSeq = (ourSeq + 1) and 0xFFFFFFFFL
+        writeToTun(fin)
+        close("handleFin dari MLBB")
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Server read loop
+    // ─────────────────────────────────────────────────────────────────────
+
+    private fun serverReadLoop() {
+        val input = serverIn ?: return
+        val buf = ByteArray(8192)
+        try {
+            while (!closed) {
+                val n = input.read(buf)
+                if (n <= 0) {
+                    if (!closed) {
+                        // v22: kalau ini sesi game-port, langsung pre-connect ke server pakai
+                        // socket fresh SEBELUM kirim FIN. Tujuannya: saat MLBB reconnect dengan
+                        // port yang sama (TIME_WAIT di server), VPN sudah punya socket lain
+                        // yang sudah ESTABLISHED → langsung pakai, tidak perlu handshake baru.
+                        // Pre-connect pakai port ephemeral OS → dijamin berbeda dari auth session.
+                        if (gamePortOnly) {
+                            val captSrv  = serverIp
+                            val captPort = serverPort
+                            val svc = vpnService as? MlbbVpnService
+                            svc?.preConnectPending?.set(true)
+                            Thread {
+                                try {
+                                    val pre = Socket()
+                                    vpnService.protect(pre)
+                                    pre.connect(
+                                        InetSocketAddress(
+                                            InetAddress.getByName(IpTcpPacket.intToIp(captSrv)),
+                                            captPort
+                                        ), 3_000
+                                    )
+                                    AppLog.add("[VPN] ✅ Pre-connect ready → localPort=${pre.localPort} (server=$captPort)")
+                                    // set socket DULU baru clear flag, supaya poll loop
+                                    // bisa langsung getAndSet setelah preConnectPending=false
+                                    svc?.pendingGameSocket?.set(pre)
+                                    svc?.preConnectPending?.set(false)
+                                } catch (e: Exception) {
+                                    AppLog.add("[VPN] ⚠️ Pre-connect gagal: $e")
+                                    svc?.preConnectPending?.set(false)
+                                }
+                            }.also { it.isDaemon = true }.start()
+                        }
+                        AppLog.add("[VPN] Server tutup koneksi port=$mlbbPort — kirim FIN ke MLBB")
+                        sendFin()
+                    }
+                    break
+                }
+                // Forge a PSH+ACK from the game server to MLBB
+                val data = buf.copyOf(n)
+                val psh = IpTcpPacket.craft(
+                    srcIp = serverIp, srcPort = serverPort,
+                    dstIp = mlbbIp,   dstPort = mlbbPort,
+                    seq = ourSeq, ack = mlbbNextSeq,
+                    flags = 0x18,   // PSH+ACK
+                    payload = data
+                )
+                ourSeq = (ourSeq + n) and 0xFFFFFFFFL
+                writeToTun(psh)
+                // Capture S→C — logCapture() cek isCapturing() internal (termasuk grace period)
+                PakatKirim.logCapture("S→C", data)
+                // VG Klaim intercept — scan 924E di SEMUA sesi Moonton
+                // (924E datang dari koneksi game-server port 10003, S→C pertama)
+                if (gamePortOnly) onServerData?.invoke(data)
+                if (gamePortOnly) {
+                    // v23: tangkap exception dari processServerPacket (mis. ZstdException)
+                    // di sini supaya TIDAK naik ke catch luar yang kirim RST ke MLBB.
+                    // Parse error ≠ network error — loop harus lanjut, bukan putus koneksi.
+                    try {
+                        InjectionEngine.processServerPacket(data, data.size)
+                    } catch (e: Exception) {
+                        AppLog.add("[VPN] ⚠️ processServerPacket err port=$mlbbPort (loop lanjut): ${e.message}")
+                    }
+                }
+                scanFor924E(data)  // scan semua sesi
+            }
+        } catch (e: Exception) {
+            if (!closed) {
+                AppLog.add("[VPN] Server read exception port=$mlbbPort: $e — kirim RST ke MLBB")
+                sendRst()
+            }
+        }
+        close("serverReadLoop selesai port=$mlbbPort")
+    }
+
+    /**
+     * Scan stream dari server untuk opcode 924E = 0x7000924E (session token delivery).
+     *
+     * Packet structure (88 bytes total, S→C, port 10003):
+     *   [4B totalLen BE][4B opcode: 70 00 92 4e][body: 80 bytes]
+     *   body[0]      = 0x01  (version)
+     *   body[1]      = 0x0a  (protobuf LEN tag)
+     *   body[2]      = 0x46  (tokenLen = 70 decimal)
+     *   body[3..72]  = 70-byte ASCII session token
+     *   body[73..77] = 01 90 1c 80 80 (constant trailer)
+     *
+     * FIX v4.8: ganti opcode E49E (tidak pernah ada di MLBB) → 924E (confirmed).
+     * Token diambil langsung dari body[3..72], tanpa marker scan.
+     * Akumulasi di srvBuf untuk mengatasi TCP fragmentation.
+     */
+    private fun scanFor924E(data: ByteArray) {
+        if (found924E) return
+        if (onSessionToken == null) {
+            AppLog.add("[VPN] ⚠️ 924E scan: onSessionToken NULL — token tidak akan dicapture!")
             return
         }
-        val port = serverPort
+        srvBuf.write(data)
+        val buf = srvBuf.toByteArray()
+        // v4.7 compat: dump tiap chunk sampai 1KB terkumpul
+        if (!srvFirstDump) {
+            val hex = data.joinToString(" ") { "%02x".format(it) }
+            AppLog.add("[VPN] srv[$mlbbPort→$serverPort] +${data.size}B total=${buf.size}: $hex")
+            if (buf.size >= 1024) srvFirstDump = true
+        }
+        if (buf.size < 12) return
 
-        Thread({
-            try {
-                val s = Socket()
-                svc.protect(s)
-                s.connect(InetSocketAddress(dstAddr, port), 10_000)
-                // Simpan hanya jika belum ada yang lebih baru
-                val old = MlbbVpnService.pendingGameSocket.getAndSet(s)
-                old?.runCatching { close() }
-                AppLog.add("[VPN] Pre-connect siap :${s.localPort}→${intToIp(serverIp)}:$port")
-            } catch (e: Exception) {
-                AppLog.add("[VPN] Pre-connect gagal: ${e.message}")
-            } finally {
-                MlbbVpnService.preConnectPending.set(false)
+        val serverIpStr = IpTcpPacket.intToIp(serverIp)
+        // Brute-force: search opcode 70 00 92 4e di seluruh stream
+        // i = posisi byte pertama opcode (harus ada 4 byte sebelumnya untuk pktLen)
+        var i = 4
+        while (i + 4 <= buf.size) {
+            if (buf[i].toInt() and 0xFF == 0x70 &&
+                buf[i+1].toInt() and 0xFF == 0x00 &&
+                buf[i+2].toInt() and 0xFF == 0x92 &&
+                buf[i+3].toInt() and 0xFF == 0x4e) {
+
+                val pktStart = i - 4
+                val pktLen = readInt32(buf, pktStart)
+                val bodyStart = i + 4   // setelah 4-byte opcode
+                val pktEnd = pktStart + pktLen
+
+                if (pktEnd > buf.size) {
+                    // Opcode ketemu tapi body belum penuh — tunggu data berikutnya
+                    val have = buf.size - pktStart
+                    AppLog.add("[VPN] 924E terdeteksi @ $serverIpStr, tunggu body ($have/$pktLen B)")
+                    return  // srvBuf tetap — data berikutnya akan melengkapi
+                }
+
+                // body[0]=0x01, body[1..?]=varint field tag (1 atau 2 byte), lalu length byte
+                // Kalau body[1] MSB set → 2-byte varint → length di body[3]
+                // Kalau body[1] MSB clear → 1-byte varint → length di body[2]
+                if (bodyStart + 3 > pktEnd) { i++; continue }
+                val tagByte = buf[bodyStart + 1].toInt() and 0xFF
+                val lenOffset = if ((tagByte and 0x80) != 0) bodyStart + 3 else bodyStart + 2
+                if (lenOffset >= pktEnd) { i++; continue }
+                val tokenLen = buf[lenOffset].toInt() and 0xFF
+                val tokenStart = lenOffset + 1
+                val tokenEnd = tokenStart + tokenLen
+
+                if (tokenEnd > pktEnd) {
+                    // Header ada tapi token terpotong — tunggu
+                    AppLog.add("[VPN] 924E body ada, token belum lengkap ($tokenLen B needed, pktEnd=$pktEnd buf=${buf.size})")
+                    return
+                }
+
+                val token = buf.copyOfRange(tokenStart, tokenEnd)
+                val tokenStr = String(token, Charsets.ISO_8859_1)
+                found924E = true
+                AppLog.add("[VPN] 🔑 924E token captured! len=$tokenLen dari $serverIpStr: $tokenStr")
+                onSessionToken?.invoke(token, serverIpStr)
+                srvBuf.reset()
+                return
             }
-        }, "pre-connect").apply { isDaemon = true; start() }
-    }
+            i++
+        }
 
-    fun close() {
-        if (closed.getAndSet(true)) return
-        InjectionEngine.setActiveOutput(null)        // lepas output stream
-        try { realSocket?.close() } catch (_: Exception) {}
-        AppLog.add("[VPN] Sesi TCP $clientPort ditutup")
-    }
-
-    // ----------------------------------------------------------------
-    // Bangun paket TCP + tulis ke TUN fd
-    // ----------------------------------------------------------------
-    private fun sendTcp(flags: Int, seq: Long, ack: Long, payload: ByteArray?) {
-        val payLen = payload?.size ?: 0
-        val pktLen = IP_HDR + TCP_HDR + payLen
-        val pkt = ByteArray(pktLen)
-
-        // ---- IP header (20 bytes) ----
-        pkt[0]  = 0x45.toByte()           // version=4, IHL=5
-        pkt[1]  = 0x00.toByte()           // DSCP/ECN
-        setU16(pkt, 2, pktLen)
-        setU16(pkt, 4, 0)                 // ID
-        setU16(pkt, 6, 0x4000)            // DF flag
-        pkt[8]  = 64.toByte()             // TTL
-        pkt[9]  = 6.toByte()              // TCP
-        setU16(pkt, 10, 0)               // checksum placeholder
-        setI32(pkt, 12, serverIp)         // src = server
-        setI32(pkt, 16, clientIp)         // dst = client
-        setU16(pkt, 10, ipChecksum(pkt))
-
-        // ---- TCP header (20 bytes) ----
-        val t = IP_HDR
-        setU16(pkt, t,     serverPort)    // src port
-        setU16(pkt, t + 2, clientPort)    // dst port
-        setU32(pkt, t + 4, seq)           // seq
-        setU32(pkt, t + 8, ack)           // ack
-        pkt[t + 12] = 0x50.toByte()       // data offset = 5 (20 bytes)
-        pkt[t + 13] = flags.toByte()
-        setU16(pkt, t + 14, 65535)        // window
-        setU16(pkt, t + 16, 0)           // checksum placeholder
-        setU16(pkt, t + 18, 0)           // urgent
-
-        payload?.copyInto(pkt, IP_HDR + TCP_HDR)
-
-        setU16(pkt, t + 16, tcpChecksum(pkt, payLen))
-
-        try {
-            synchronized(tunOut) { tunOut.write(pkt); tunOut.flush() }
-        } catch (e: Exception) {
-            if (!closed.get()) AppLog.add("[VPN] tunOut error: ${e.message}")
+        // Safety cap: 512KB tanpa 924E → berhenti scan (hindari OOM)
+        if (srvBuf.size() > 524_288) {
+            AppLog.add("[VPN] ⚠️ 512KB tanpa 924E — scan dihentikan")
+            found924E = true
+            srvBuf.reset()
         }
     }
 
-    // ---- IP checksum ----
-    private fun ipChecksum(pkt: ByteArray): Int {
-        var s = 0L
-        for (i in 0 until 10 step 2)
-            s += (((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)).toLong()
-        // skip bytes 10-11 (checksum field itself)
-        for (i in 12 until IP_HDR step 2)
-            s += (((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)).toLong()
-        while (s shr 16 != 0L) s = (s and 0xFFFF) + (s shr 16)
-        return (s.inv() and 0xFFFF).toInt()
-    }
+    // ─────────────────────────────────────────────────────────────────────
+    // MLBB appSeq tracking / injection-bump
+    // ─────────────────────────────────────────────────────────────────────
 
-    // ---- TCP checksum dengan pseudo-header ----
-    private fun tcpChecksum(pkt: ByteArray, payLen: Int): Int {
-        val tcpLen = TCP_HDR + payLen
-        // pseudo-header: srcIP(4) dstIP(4) zero(1) proto(1) tcpLen(2)
-        val ph = ByteArray(12 + tcpLen)
-        setI32(ph, 0, serverIp)
-        setI32(ph, 4, clientIp)
-        ph[8] = 0; ph[9] = 6
-        setU16(ph, 10, tcpLen)
-        pkt.copyInto(ph, 12, IP_HDR, IP_HDR + tcpLen)
+    /**
+     * Scan [payload] for MLBB-protocol packet headers, track byte[10] (appSeq),
+     * and if [pendingSeqBump] is set, increment the first found packet's appSeq
+     * by 1 to avoid a collision with our last injected packet.
+     *
+     * Returns [payload] (possibly mutated in-place) so the caller can forward it.
+     *
+     * Heuristic: MLBB opcode top byte is always 0x70 (at payload offset 4).
+     * We only handle the case where the first packet starts at offset 0 —
+     * good enough for injection timing, since MLBB writes one protocol packet
+     * per send() call and TCP usually keeps them in separate segments.
+     */
+    private fun trackAndPatch(payload: ByteArray): ByteArray {
+        if (payload.size < 14) return payload
+        // Quick sanity check: opcode top byte
+        if (payload[4].toUByte().toInt() != 0x70) return payload
 
-        var s = 0L
-        var i = 0
-        while (i < ph.size - 1) {
-            s += (((ph[i].toInt() and 0xFF) shl 8) or (ph[i + 1].toInt() and 0xFF)).toLong()
-            i += 2
+        val pktLen = readInt32(payload, 0)
+        if (pktLen < 14 || pktLen > MAX_MLBB_PKT) return payload
+
+        val appSeq = payload[10].toUByte().toInt()
+        val bump = pendingSeqBump
+        if (bump > 0) {
+            payload[10] = ((appSeq + bump) and 0xFF).toByte()
+            pendingSeqBump = 0
+            Log.d(TAG, "appSeq bumped $appSeq → ${(appSeq+bump) and 0xFF} (+$bump)")
         }
-        if (ph.size % 2 != 0) s += (ph.last().toInt() and 0xFF).toLong() shl 8
-        while (s shr 16 != 0L) s = (s and 0xFFFF) + (s shr 16)
-        return (s.inv() and 0xFFFF).toInt()
+        lastAppSeq.set(payload[10].toUByte().toInt())
+        // Notify InjectionEngine tentang seq 2-byte terbaru untuk crafting klaim paket
+        InjectionEngine.trackClientSeq(payload)
+        return payload
     }
 
-    // ---- Helper byte manipulation ----
-    private fun setU16(b: ByteArray, o: Int, v: Int) {
-        b[o]     = ((v shr 8) and 0xFF).toByte()
-        b[o + 1] = (v and 0xFF).toByte()
-    }
-    private fun setI32(b: ByteArray, o: Int, v: Int) {
-        b[o]     = ((v shr 24) and 0xFF).toByte()
-        b[o + 1] = ((v shr 16) and 0xFF).toByte()
-        b[o + 2] = ((v shr 8) and 0xFF).toByte()
-        b[o + 3] = (v and 0xFF).toByte()
-    }
-    private fun setU32(b: ByteArray, o: Int, v: Long) = setI32(b, o, v.toInt())
-    private fun inc32(v: Long)                  = (v + 1L) and 0xFFFFFFFFL
-    private fun addLen32(v: Long, n: Int)       = (v + n.toLong()) and 0xFFFFFFFFL
-    private fun intToBytes(v: Int)              = byteArrayOf(
-        (v shr 24).toByte(), (v shr 16).toByte(), (v shr 8).toByte(), v.toByte()
-    )
-    private fun intToIp(v: Int) =
-        "${(v shr 24) and 0xFF}.${(v shr 16) and 0xFF}.${(v shr 8) and 0xFF}.${v and 0xFF}"
+    private fun readInt32(b: ByteArray, off: Int) =
+        (b[off].toUByte().toInt() shl 24) or (b[off+1].toUByte().toInt() shl 16) or
+        (b[off+2].toUByte().toInt() shl 8) or b[off+3].toUByte().toInt()
 
-    companion object {
-        private const val IP_HDR   = 20
-        private const val TCP_HDR  = 20
-        private const val FLAG_FIN = 0x01
-        private const val FLAG_SYN = 0x02
-        @Suppress("unused")
-        private const val FLAG_RST = 0x04
-        private const val FLAG_PSH = 0x08
-        private const val FLAG_ACK = 0x10
+    // ─────────────────────────────────────────────────────────────────────
+    // ACK / RST helpers
+    // ─────────────────────────────────────────────────────────────────────
+
+    private fun sendAck() {
+        val ack = IpTcpPacket.craft(
+            srcIp = serverIp, srcPort = serverPort,
+            dstIp = mlbbIp,   dstPort = mlbbPort,
+            seq = ourSeq, ack = mlbbNextSeq,
+            flags = 0x10   // ACK
+        )
+        writeToTun(ack)
+    }
+
+    private fun sendFin() {
+        val fin = IpTcpPacket.craft(
+            srcIp = serverIp, srcPort = serverPort,
+            dstIp = mlbbIp,   dstPort = mlbbPort,
+            seq = ourSeq, ack = mlbbNextSeq,
+            flags = 0x11   // FIN+ACK
+        )
+        ourSeq = (ourSeq + 1) and 0xFFFFFFFFL
+        writeToTun(fin)
+    }
+
+    private fun sendRst() {
+        val rst = IpTcpPacket.craft(
+            srcIp = serverIp, srcPort = serverPort,
+            dstIp = mlbbIp,   dstPort = mlbbPort,
+            seq = ourSeq, ack = mlbbNextSeq,
+            flags = 0x04   // RST
+        )
+        writeToTun(rst)
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Lifecycle
+    // ─────────────────────────────────────────────────────────────────────
+
+    fun close(reason: String = "unspecified") {
+        if (closed) return
+        closed = true
+        state = State.CLOSED
+        try { serverSocket?.close() } catch (_: Exception) {}
+        AppLog.add("[VPN] Sesi port=$mlbbPort TUTUP: $reason")
+        onClosed()
+        Log.d(TAG, "Session closed port=$mlbbPort reason=$reason")
     }
 }

@@ -90,7 +90,6 @@ class MainActivity : Activity() {
     private var tvBat: TextView? = null
     private var tvAuto: TextView? = null
     private var tvNotif: TextView? = null
-    private var tvVpn: TextView? = null
     private var izinIcon: ImageView? = null
     private var izinState = 0
     private var focusSink: View? = null
@@ -219,25 +218,6 @@ class MainActivity : Activity() {
         hideKeyboard()
         super.onPause()
         h.removeCallbacks(ticker)
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_VPN) {
-            if (resultCode == android.app.Activity.RESULT_OK) {
-                VpnManager.startVpn(this)
-                val m = pendingVpnMode.also { pendingVpnMode = -1 }
-                if (m >= 0) {
-                    toast("VPN aktif, memulai…")
-                    h.postDelayed({ begin(m) }, 700) // auto-lanjut, tidak perlu tekan lagi
-                } else {
-                    toast("VPN MLBB aktif")
-                }
-            } else {
-                toast("Izin VPN ditolak — VPN diperlukan untuk menangkap paket MLBB")
-            }
-        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -806,7 +786,6 @@ class MainActivity : Activity() {
         tvBat = null
         tvAuto = null
         tvNotif = null
-        tvVpn = null
         izinIcon = null
         izinState = 0
         lastFracC = -1f
@@ -1016,39 +995,17 @@ class MainActivity : Activity() {
         return sv
     }
 
-    // Request code untuk izin VPN dari sistem
-    private val REQ_VPN = 7701
-    private var pendingVpnMode = -1   // mode klaim/kirim yang menunggu izin VPN
-
-    // Mulai proses: cek VPN aktif → nyalakan Aksesibilitas → jalankan
+    // Mulai proses: panggil ensureVpnThenBegin supaya VPN auto-start
     private fun begin(mode: Int) {
         hideKeyboard()
+        ensureVpnThenBegin(mode)
+    }
+
+    // Internal begin — dipanggil setelah VPN aktif
+    private fun beginInternal(mode: Int) {
         askNotif()
-
-        // VPN harus aktif sebelum klaim/kirim dimulai.
-        // Cek ganda: isRunning() bisa stale kalau service crash tanpa reset flag.
-        val vpnActuallyUp = VpnManager.isRunning() && MlbbVpnService.instance != null
-        if (!vpnActuallyUp) {
-            if (VpnManager.isRunning()) VpnManager.setRunning(false) // reset flag stale
-            val vpnIntent = VpnManager.prepareVpn(this)
-            if (vpnIntent != null) {
-                // Minta izin VPN ke pengguna terlebih dahulu
-                pendingVpnMode = mode
-                @Suppress("DEPRECATION")
-                startActivityForResult(vpnIntent, REQ_VPN)
-                toast("Aktifkan VPN untuk menangkap paket MLBB")
-            } else {
-                // Izin sudah ada, langsung start lalu retry otomatis
-                VpnManager.startVpn(this)
-                toast("VPN MLBB diaktifkan, menunggu…")
-                h.postDelayed({ begin(mode) }, 700)
-            }
-            return
-        }
-
         val changed = AutoAccess.ensure(applicationContext)
         val go = {
-            PakatKirim.aktifkanTangkap(if (mode == 1) "KirimBBC" else "KlaimVG")
             val r = if (mode == 1) Engine.start(applicationContext, 1) else Engine.start(applicationContext)
             if (r != null) toast(r)
             tick()
@@ -1156,6 +1113,83 @@ class MainActivity : Activity() {
         return rowL
     }
 
+    // Mini stepper — lebih kecil dari bbcStepper, dipakai di row berdampingan.
+    // showK: apakah menampilkan label "k" setelah angka (untuk nilai ribuan)
+    private fun miniStepper(initVal: Int, maxVal: Int, showK: Boolean, onChange: (Int) -> Unit): LinearLayout {
+        val rowL = LinearLayout(this)
+        rowL.orientation = LinearLayout.HORIZONTAL
+        rowL.gravity = Gravity.CENTER_VERTICAL
+        rowL.setPadding(dp(5), 0, dp(5), 0)
+        rowL.background = GlassDrawable(dp(29).toFloat(), dp(1).toFloat())
+
+        val num = EditText(this)
+        num.setText(initVal.toString())
+        num.setTextColor(C_FG)
+        num.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+        num.typeface = Typeface.DEFAULT_BOLD
+        num.background = null
+        num.gravity = Gravity.CENTER
+        num.inputType = InputType.TYPE_CLASS_NUMBER
+        num.setSingleLine(true)
+        num.filters = arrayOf<InputFilter>(InputFilter.LengthFilter(4))
+        num.imeOptions = EditorInfo.IME_ACTION_DONE
+        num.minWidth = dp(8)
+        num.includeFontPadding = false
+        num.fontFeatureSettings = "tnum"
+        num.setPadding(dp(6), dp(6), 0, dp(6))
+        num.setOnEditorActionListener { _, _, _ -> hideKeyboard(); true }
+        num.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                val v = (s?.toString() ?: "").trim().toIntOrNull()?.coerceIn(0, maxVal) ?: 0
+                onChange(v)
+            }
+        })
+
+        fun delta(dv: Int) {
+            val cur = num.text.toString().trim().toIntOrNull() ?: 0
+            val nv = (cur + dv).coerceIn(0, maxVal)
+            if (nv != cur) {
+                num.setText(nv.toString())
+                num.setSelection(num.text.length)
+                num.animate().cancel()
+                num.animate().scaleX(1.06f).scaleY(1.06f).setDuration(60).withEndAction {
+                    num.animate().scaleX(1f).scaleY(1f).setDuration(160).setInterpolator(OvershootInterpolator(2f)).start()
+                }.start()
+            }
+        }
+
+        fun stepBtn(res: Int, label: String, dv: Int): FrameLayout {
+            val b = FrameLayout(this)
+            val g = GlassDrawable(dp(18).toFloat(), dp(1).toFloat())
+            b.background = g
+            b.contentDescription = label
+            b.addView(iconView(this, res, C_FG), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+            val rt = RepeatTouch(h, g) { delta(dv) }
+            b.setOnTouchListener(rt)
+            b.setOnClickListener { if (!rt.consumeClick()) delta(dv) }
+            return b
+        }
+
+        val mid = LinearLayout(this)
+        mid.orientation = LinearLayout.HORIZONTAL
+        mid.gravity = Gravity.CENTER
+        mid.addView(num, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        if (showK) {
+            val kTv = tv("k", 18f, true, C_MUT)
+            kTv.includeFontPadding = false
+            kTv.setPadding(dp(2), dp(6), dp(6), dp(6))
+            mid.addView(kTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        } else {
+            num.setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        rowL.addView(stepBtn(R.drawable.ic_minus, "Kurangi", -1), LinearLayout.LayoutParams(dp(36), dp(36)))
+        rowL.addView(mid, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        rowL.addView(stepBtn(R.drawable.ic_plus, "Tambah", 1), LinearLayout.LayoutParams(dp(36), dp(36)))
+        return rowL
+    }
+
     private fun bbcHome(): View {
         val (sv, col) = page()
 
@@ -1171,7 +1205,11 @@ class MainActivity : Activity() {
         bBar = bar
 
         val idF = FloatField(this, "ID penerima", true, Prefs.bbcId, { hideKeyboard() }) { t -> Prefs.bbcId = t.trim() }
-        val nickF = FloatField(this, "Nick penerima", false, Prefs.bbcNick, { hideKeyboard() }) { t -> Prefs.bbcNick = t }
+        val nickF = FloatField(
+            this, "Nick penerima", true,
+            Prefs.bbcNick,
+            { hideKeyboard() }
+        ) { t -> Prefs.bbcNick = t.trim() }
         val stepper = bbcStepper()
         val startF = FloatField(
             this, "Mulai dari server", true,
@@ -1207,7 +1245,7 @@ class MainActivity : Activity() {
         r1.addView(nickF, lpb)
         card.addView(r1, lpw(0, 16))
 
-        card.addView(stepper, lpw(58, 10))
+        card.addView(stepper, lpw(0, 10))
 
         val r2 = LinearLayout(this)
         r2.orientation = LinearLayout.HORIZONTAL
@@ -1239,8 +1277,6 @@ class MainActivity : Activity() {
                 idF.alert()
             } else if (Prefs.bbcAmount <= 0) {
                 shake(stepper, dp(7).toFloat())
-            } else if (Prefs.bbcMatchNick && Prefs.bbcNick.trim().isEmpty()) {
-                nickF.alert()
             } else if (Prefs.serverCount < 2) {
                 cnt.alert()
             } else {
@@ -1266,6 +1302,66 @@ class MainActivity : Activity() {
         return outer
     }
 
+    private val VPN_REQ = 9999
+    private var pendingBeginMode = -1
+
+    /** Pastikan VPN aktif, lalu lanjut begin. Kalau perlu izin, minta dulu. */
+    private fun ensureVpnThenBegin(mode: Int) {
+        if (VpnInjectorManager.isRunning()) {
+            beginInternal(mode)
+            return
+        }
+        pendingBeginMode = mode
+        val intent = VpnInjectorManager.prepareVpn(this)
+        if (intent != null) {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, VPN_REQ)
+        } else {
+            VpnInjectorManager.startVpn(applicationContext)
+            toast("VPN dimulai — menunggu koneksi...")
+            // Tunggu VPN aktif, lalu mulai
+            waitVpnThenBegin(mode)
+        }
+    }
+
+    private fun waitVpnThenBegin(mode: Int) {
+        var waited = 0
+        val poll = object : Runnable {
+            override fun run() {
+                if (VpnInjectorManager.isRunning()) {
+                    beginInternal(mode)
+                    return
+                }
+                waited += 200
+                if (waited >= 5000) {
+                    toast("VPN gagal aktif, coba lagi")
+                    return
+                }
+                h.postDelayed(this, 200)
+            }
+        }
+        h.postDelayed(poll, 200)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == VPN_REQ) {
+            if (resultCode == RESULT_OK) {
+                VpnInjectorManager.startVpn(applicationContext)
+                toast("VPN dimulai — menunggu koneksi...")
+                if (pendingBeginMode >= 0) {
+                    waitVpnThenBegin(pendingBeginMode)
+                    pendingBeginMode = -1
+                }
+            } else {
+                toast("Izin VPN ditolak — tidak bisa mulai Klaim/Kirim")
+                pendingBeginMode = -1
+            }
+            tick()
+        }
+    }
+
     private fun logTab(): View {
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
@@ -1288,10 +1384,7 @@ class MainActivity : Activity() {
             Engine.diagnose(applicationContext)
             toast("Pindah ke game dalam 15 detik, lalu diam")
         }
-        val b4 = btn("Log Jaringan") {
-            startActivity(android.content.Intent(this, LogJaringanActivity::class.java))
-        }
-        for (b in listOf(b1, b2, b3, b4)) {
+        for (b in listOf(b1, b2, b3)) {
             val p = LinearLayout.LayoutParams(0, dp(48), 1f)
             p.setMargins(dp(3), 0, dp(3), 0)
             rowB.addView(b, p)
@@ -1417,29 +1510,6 @@ class MainActivity : Activity() {
                 }
             }
         )
-        // ---- VPN MLBB ----
-        val vpnTv = tv("", 15f, false, C_MUT)
-        tvVpn = vpnTv
-        izinBody.addView(divider())
-        izinBody.addView(
-            linkRow("VPN Tangkap MLBB", vpnTv) {
-                if (VpnManager.isRunning()) {
-                    VpnManager.stopVpn(this)
-                    toast("VPN dimatikan")
-                } else {
-                    val vpnIntent = VpnManager.prepareVpn(this)
-                    if (vpnIntent != null) {
-                        @Suppress("DEPRECATION")
-                        startActivityForResult(vpnIntent, REQ_VPN)
-                    } else {
-                        VpnManager.startVpn(this)
-                        toast("VPN MLBB aktif")
-                    }
-                }
-                tick()
-            }
-        )
-
         var izinOpen = !izinOk()
         izinBody.visibility = if (izinOpen) View.VISIBLE else View.GONE
         izinChev.rotation = if (izinOpen) 180f else 0f
@@ -1980,12 +2050,6 @@ class MainActivity : Activity() {
         if (bt != null) {
             bt.text = if (batOk) "Tanpa batasan" else "Belum diatur"
             bt.setTextColor(if (batOk) C_ACC else C_MUT)
-        }
-        val vt = tvVpn
-        if (vt != null) {
-            val vpnOn = VpnManager.isRunning()
-            vt.text = if (vpnOn) "Aktif (MLBB)" else "Belum aktif"
-            vt.setTextColor(if (vpnOn) C_ACC else C_MUT)
         }
 
         // Ringkasan Izin: centang lembut kalau beres, tanda seru kalau ada yang kurang

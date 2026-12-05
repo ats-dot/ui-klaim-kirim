@@ -549,8 +549,13 @@ object Engine {
 
     internal fun eventMarks(s: Scr): Int = EVENT_MARKS.count { s.all.contains(it) }
 
+    // "pembaruan"/"pembaharuan" juga cocok dengan banner notifikasi "Pembaruan Fitur Galeri" yang nongol
+    // permanen di pojok kiri bawah lobby (bukan halaman event sungguhan) — itu bikin eventOpen() salah
+    // positif terus-menerus di lobby normal, sehingga kode berulang kali menekan Back (bukan ketuk avatar)
+    // dan Back itulah yang memicu dialog "Keluar". Dikecualikan di sini dengan cek "fiturgaleri".
     internal fun eventOpen(s: Scr): Boolean =
-        s.has("vanguardcoin", "coinsupply", "pembaruan", "pembaharuan", "masukanadvance")
+        s.has("vanguardcoin", "coinsupply", "masukanadvance") ||
+        ((s.has("pembaruan") || s.has("pembaharuan")) && !s.has("fiturgaleri"))
 
     // Nama server yang sah: hanya nomor dalam rentang Pengaturan (awalnya s57092 sampai s57115).
     // OCR yang kehilangan satu digit (misalnya s5094) diperbaiki kalau hanya ada SATU nomor dalam rentang yang cocok.
@@ -822,6 +827,18 @@ object Engine {
 
     private fun popupsRaw(s: Scr): Boolean {
         if (resourceFailPopup(s)) return true
+        // Popup "Announcement" (muncul saat ganti server atau baru buka game): judul "Announcement",
+        // body berisi "Update Versi" atau pemberitahuan lain, tombol "Got it" di bawah.
+        // Footer "Saya telah membaca..." bisa memicu cek loading screen di awaitLobby, makanya
+        // loading check sudah diperbaiki. Di sini popup ini ditangani sedini mungkin.
+        if (s.has("announcement", "updateversi") && s.has("gotit")) {
+            log("Popup Announcement muncul, mengetuk Got it")
+            val btn = s.exact("gotit")
+            if (btn != null) tapLine(btn, "Got it (Announcement)")
+            else tapXY(s.w * 0.5f, s.h * 0.90f, "Got it (Announcement, posisi tetap)")
+            sleepMs(500)
+            return true
+        }
         if (closeCamMenu(s)) return true
         if (leaveVideoPages(s)) return true
         if (s.has("masterycode")) {
@@ -925,6 +942,10 @@ object Engine {
     }
 
     internal fun awaitLobby(maxSec: Int, needLoad: Boolean = false): Scr {
+        // Titik tangkap #1: dari awal masuk (atau sesudah Ganti Server) sampai lobby terdeteksi.
+        // Ini nyakup handshake auth (10200), token sesi 924E (10003), dan broadcast awal.
+        PakatKirim.reset()
+        PakatKirim.aktifkanTangkap("Masuk-GantiServer ke Lobby")
         popupSeen = false
         val t0 = now()
         var okCount = 0
@@ -933,21 +954,25 @@ object Engine {
         var loadLogged = false
         var loadSeen = false
         var roleTries = 0
+        var lastBonusCheck = 0L
+        var lastWaitLog = 0L
         val quietMs = 15_000L
         while (now() - t0 < maxSec * 1000L) {
             // Baca hanya strip bawah layar: cukup untuk mengenali "Memuat Game" dan menu lobby
             var s = cap(R_BOTTOM)
             lastActive = now()
             val elapsed = now() - t0
-            if (elapsed > (relaunched + 1) * 100_000L && relaunched < 2) {
+            if (elapsed > 60_000L + relaunched * 60_000L && relaunched < 2) {   // v20: 60s, 120s (was 100s, 200s)
                 relaunched++
                 log("Lobby belum muncul, membuka game lagi (" + relaunched + "/2)")
                 launch()
                 sleepS(5.0)
                 continue
             }
-            // Layar loading ("Memuat Game..." + tulisan persyaratan di bawahnya): jangan diketuk
-            if (s.has("memuatgame", "sayatelahmembaca")) {
+            // Layar loading ("Memuat Game..." + tulisan persyaratan di bawahnya): jangan diketuk.
+            // Popup Announcement juga punya "sayatelahmembaca" di footer, tapi dia punya "gotit" —
+            // eksklusi !gotit mencegah false-positive: popup Announcement tidak akan dianggap loading screen.
+            if (s.has("memuatgame", "sayatelahmembaca") && !s.has("gotit")) {
                 okCount = 0
                 loadSeen = true
                 if (checkResourceFail()) continue
@@ -967,7 +992,10 @@ object Engine {
             if (isLobby(s) && !tooEarly) {
                 okCount++
                 if (okCount >= 2) {
-                    log("Lobby terdeteksi")
+                    log("Lobby terdeteksi — tunggu UI selesai load (4.5 detik)...")
+                    sleepMs(4_500L)   // v20: lobby keywords muncul sebelum spinner hilang — tunggu UI interaktif
+                    log("Lobby siap")
+                    PakatKirim.reset()
                     BbcEngine.onLobbyDetected()
                     return s
                 }
@@ -975,11 +1003,30 @@ object Engine {
                 continue
             }
             okCount = 0
+            // Layar Bonus Login 9 Hari bisa muncul sebelum lobby (langsung setelah ganti server / buka game).
+            // "klaim" muncul di strip bawah (tombol di tiap kartu, y≈85%). Konfirmasi layar penuh setiap 2 detik.
+            // Langsung ketuk Back tanpa menunggu quietMs — layar ini hanya tampil setelah game selesai load.
+            if (s.has("klaim") && now() - lastBonusCheck > 2000L) {
+                lastBonusCheck = now()
+                val full = cap()
+                if (full.has("bonuslogin") && !isLobby(full)) {
+                    log("Layar Bonus Login 9 Hari terdeteksi sebelum lobby, menutup dengan Back")
+                    back()
+                    loadSeen = true
+                    sleepMs(600)
+                    continue
+                }
+            }
             if (elapsed < quietMs || tooEarly) {
                 // Game masih memuat: jangan mengetuk apa pun
                 if (!quietLogged) {
                     log("Game sedang loading, menunggu (tidak mengetuk apa pun)")
                     quietLogged = true
+                }
+                // Log periodik tiap 10 detik supaya tidak keliatan diam/macet
+                if (now() - lastWaitLog > 10_000L) {
+                    log("Masih nunggu game selesai load... (${elapsed / 1000}s dari ${maxSec}s maks)")
+                    lastWaitLog = now()
                 }
                 if (checkResourceFail()) continue
                 sleepMs(400)
@@ -987,10 +1034,26 @@ object Engine {
             }
             // Strip bawah tidak cukup mengenali layar: baca layar penuh
             s = cap()
+            // Layar loading masih muncul di baca penuh (quietMs terlewat tapi game belum selesai load)
+            if (s.has("memuatgame") || (s.has("sayatelahmembaca") && !s.has("gotit"))) {
+                log("Masih memuat game (layar penuh terdeteksi), tunggu lagi...")
+                loadSeen = true
+                sleepMs(800)
+                continue
+            }
+            // OCR membaca panel floating VGKlaim sendiri (bukan layar game)
+            // — terjadi ketika titik melayang ter-expand dan menutupi MLBB
+            if (s.all.contains("kirimbbcklaimvg") || s.all.contains("logberanda")) {
+                log("OCR baca panel VGKlaim sendiri (panel floating aktif?) — buka MLBB ke depan...")
+                launch()
+                sleepMs(1500)
+                continue
+            }
             if (isLobby(s) && !eventOpen(s) && !isServerList(s)) {
                 okCount++
                 if (okCount >= 2) {
                     log("Lobby terdeteksi")
+                    PakatKirim.reset()
                     BbcEngine.onLobbyDetected()
                     return s
                 }
@@ -998,7 +1061,7 @@ object Engine {
                 continue
             }
             if (!popups(s)) {
-                log("Menunggu layar dikenali...")
+                log("Menunggu layar dikenali... teks: " + s.all.take(200))
                 sleepMs(500)
             }
         }
@@ -1228,10 +1291,17 @@ object Engine {
             popupSeen = true
             return true
         }
-        // Dialog "Keluar" (Kamu masih memiliki hadiah gratis yang belum diklaim hari ini): tidak punya tombol X, tutup dengan Back
+        // Dialog "Keluar" (Kamu masih memiliki hadiah gratis yang belum diklaim hari ini) muncul KARENA
+        // sebuah ketukan Back di lobby — jadi menutupnya cukup 1x Back lagi (bukan tombol Klaim: itu malah
+        // membuka halaman Bonus Login 9 Hari, bukan menutup dialog). Sebelumnya loop ini memanggil back()
+        // lalu langsung continue tanpa menunggu dialognya benar-benar hilang; pembacaan layar berikutnya
+        // masih menangkap teks dialog yang sama (transisi belum selesai) dan back() dipanggil LAGI — back
+        // kedua inilah yang memicu ulang dialog Keluar di lobby, jadi tampak seperti loop tanpa akhir.
+        // Fix: tunggu teks layar berubah dulu sebelum keluar dari fungsi ini, supaya tidak ada back() ganda.
         if (s.has("hadiahgratis", "belumdiklaimhariini")) {
             log("Dialog Keluar (hadiah gratis belum diklaim) ditutup dengan Back")
             back()
+            waitScreenChange(s.all)
             popupSeen = true
             return true
         }
@@ -2538,7 +2608,6 @@ object Engine {
         var claimed = 0
         var idle = 0
         var noPopup = 0
-        PakatKirim.aktifkanTangkap("KlaimVG") // titik 1: loop utama klaim
         for (round in 0 until maxRounds) {
             if (now() - serverT0 > 15 * 60_000L) throw Stop("Server ini terlalu lama (>15 menit)")
             var s = if (round == 0 && first != null) first else cap(R_PANEL)
@@ -2558,6 +2627,7 @@ object Engine {
                 break
             }
             if (l == null) break
+            PakatKirim.marker("TAP:Klaim_$label")
             tapLine(l, "Klaim (" + label + ")")
             claimed++
             lastActive = now()
@@ -2747,18 +2817,22 @@ object Engine {
         if (needPergi) {
             val g = s.exact("pergi")
             if (g != null) {
+                // v15: bersihkan flag TCP sebelum tap Pergi
+                InjectionEngine.clearAdvServerPergiFlag()
                 tapLine(g, "Pergi")
-                // Begitu halaman Pusat Bantuan terbaca, langsung kembali
+                // v15: deteksi via TCP — tunggu S→C op=7000859a (AdvServer Pergi ack).
+                // Dari PCAP: ack datang ~77ms setelah C→S 7000849a, ~350ms setelah tap.
+                // Fallback: kalau TCP belum naik tunggu 1500ms saja (cukup untuk navigasi selesai).
                 var seen = false
                 val t0 = now()
-                while (now() - t0 < 5000L) {
-                    val sp = cap(R_TOP)
-                    if (sp.has("pusatbantuan")) {
+                while (now() - t0 < 3000L) {
+                    if (InjectionEngine.isAdvServerPergiConfirmed()) {
                         seen = true
                         break
                     }
+                    Thread.sleep(50)
                 }
-                log(if (seen) "Pusat Bantuan terbaca, kembali" else "Pusat Bantuan tidak terbaca, tetap kembali")
+                log(if (seen) "Pergi dikonfirmasi via TCP (7000859a) ts=${now()-t0}ms" else "Pergi timeout, lanjut kembali")
                 back()
                 if (!waitEventOpen(3.0)) {
                     log("Kembali dari Pergi, membuka Event lagi")
@@ -2791,13 +2865,13 @@ object Engine {
                 if (re != null) s = re
             }
             if (panelUp(s)) {
-                PakatKirim.aktifkanTangkap("KlaimVG") // titik 2a: koin x20 via Pergi
+                PakatKirim.marker("TAP:koin_x20_viaPergi")
                 tapXY(s.w * COIN_X, s.h * COIN_Y, if (visible) "koin x20" else "koin x20 (koin belum tampak emas)")
                 if (!waitOk()) {
                     // Tidak ada popup OK: belum terklaim. Ketuk ulang SEKALI selagi koin masih terlihat siap
                     val s3 = cap(R_PANEL)
                     if (panelUp(s3) && (coinGold(s3) >= GOLD_MIN || coinRed(s3) >= RED_MIN)) {
-                        PakatKirim.aktifkanTangkap("KlaimVG") // titik 2b: koin x20 ulang via Pergi
+                        PakatKirim.marker("TAP:koin_x20_ulang")
                         tapXY(s3.w * COIN_X, s3.h * COIN_Y, "koin x20 (ulang)")
                         waitOk()
                     }
@@ -2821,7 +2895,7 @@ object Engine {
             if (now() - tr > 2000L) break
         }
         if (panelUp(s)) {
-            PakatKirim.aktifkanTangkap("KlaimVG") // titik 3: koin x20 tanpa Pergi
+            PakatKirim.marker("TAP:koin_x20_langsung")
             tapXY(s.w * COIN_X, s.h * COIN_Y, if (ready) "koin x20" else "koin x20 (titik merah belum terlihat)")
             waitOk()
         }
@@ -2871,8 +2945,8 @@ object Engine {
             log("Keuntungan Vanguard: belum waktunya klaim lagi, dilewati")
             return
         }
-        PakatKirim.aktifkanTangkap("KlaimVG") // titik 4: ketuk lencana Keuntungan Vanguard
         for (attempt in 0 until 2) {
+            PakatKirim.marker("TAP:lencana_Keuntungan_VG" + (if (attempt > 0) "_ulang" else ""))
             tapXY(s.w * BENEFIT_X, s.h * BENEFIT_Y, "lencana I (Keuntungan Vanguard)" + (if (attempt > 0) " (ulang)" else ""))
             lastActive = now()
             if (waitOk(2500L)) {
@@ -2895,7 +2969,11 @@ object Engine {
         log("Keuntungan Vanguard: tidak ada popup hadiah sesudah 2 ketukan")
     }
 
-    private val menuAge = listOf("verifikasiusia")
+    // FIX: OCR sering memotong teks tab kalau sebagian off-screen.
+    // "Verifikasi Usia" → norm "verifikasiusia", tapi OCR di device return "ikasiusia"
+    // (prefix "verifi" terpotong). Tambah fallback "ikasiusia" supaya s.find() bisa match.
+    // AppLog konfirmasi: line 695 "Verifikasi Usia: menu tidak ada" karena cuma cek "verifikasiusia".
+    private val menuAge = listOf("verifikasiusia", "ikasiusia")
     private val panelAge = listOf("verifikasiusia", "penghubunganakun", "orangtua", "satukali")
 
     // Tombol "Klaim Semua": emas = siap, abu-abu = sudah diklaim. Diukur dari warna di kiri dan kanan tulisan.
@@ -2963,6 +3041,7 @@ object Engine {
             }
             log("Verifikasi Usia: tombol berubah emas saat dibaca ulang, diklaim")
         }
+        PakatKirim.marker("TAP:Klaim_Verifikasi_Usia")
         tapLine(b!!, "Klaim Semua (Verifikasi Usia)")
         lastActive = now()
 
@@ -3091,7 +3170,6 @@ object Engine {
             cancelPeti()
             return
         }
-        PakatKirim.aktifkanTangkap("KlaimVG") // titik 5: Konfirmasi verifikasi usia
         tapLine(kb, "Konfirmasi")
         lastActive = now()
         if (waitOk()) log("Verifikasi Usia selesai (Vanguard Coin 300)") else log("Verifikasi Usia: popup hasil tidak terbaca")
@@ -3125,18 +3203,27 @@ object Engine {
             }
         }
 
+        // Titik tangkap #2–#5: tiap jenis klaim VG dapat file capture sendiri-sendiri (reset dulu
+        // supaya tidak nyambung ke file titik sebelumnya, lalu PakatKirim.reset() lagi sesudahnya
+        // supaya traffic di antara titik tidak ikut kecatet di titik berikutnya).
         val pending = ArrayList<MenuTask>()
-        if (Prefs.claimAge) pending.add(MenuTask("Verifikasi Usia", menuAge, panelAge, strict = listOf("satukali", "penghubunganakun", "orangtua")) { m -> claimAgePanel(m) })
+        if (Prefs.claimAge) pending.add(MenuTask("Verifikasi Usia", menuAge, panelAge, strict = listOf("satukali", "penghubunganakun", "orangtua")) { m ->
+            PakatKirim.reset(); PakatKirim.aktifkanTangkap("Verifikasi Usia")
+            try { claimAgePanel(m) } finally { PakatKirim.reset() }
+        })
         pending.add(MenuTask("Vanguard Coin Supply", menuSupply, panelSupply, strict = listOf("loginkedalam", "selesaikan1", "menangkan2")) { m ->
-            val n = claimLoop("Vanguard Coin Supply", 3, m)
+            PakatKirim.reset(); PakatKirim.aktifkanTangkap("Vanguard Coin Supply")
+            val n = try { claimLoop("Vanguard Coin Supply", 3, m) } finally { PakatKirim.reset() }
             log("Vanguard Coin Supply selesai (" + n + " ketukan klaim)")
         })
         pending.add(MenuTask("Hadiah Pembaruan", menuUpdate, panelUpdate, strict = listOf("menggapaibintang", "patchbaru", "versigame")) { m ->
-            val n = claimLoop("Hadiah Pembaruan", 3, m)
+            PakatKirim.reset(); PakatKirim.aktifkanTangkap("Hadiah Pembaruan")
+            val n = try { claimLoop("Hadiah Pembaruan", 3, m) } finally { PakatKirim.reset() }
             log("Hadiah Pembaruan selesai (" + n + " ketukan klaim)")
         })
         pending.add(MenuTask("Masukan Advance Server", menuFeedback, panelFeedback, strict = listOf("berikanmasukan", "menemukanbug", "pengalamanburuk")) { m ->
-            claimCoin(m)
+            PakatKirim.reset(); PakatKirim.aktifkanTangkap("Masukan Advance Server")
+            try { claimCoin(m) } finally { PakatKirim.reset() }
             log("Masukan Advance Server selesai")
         })
         pending.add(MenuTask("Keuntungan Vanguard", menuBenefit, panelBenefit, strict = panelBenefit) { _ ->
@@ -3378,6 +3465,9 @@ object Engine {
         resetStats()
         status = "Klaim " + name
         log("===== SERVER " + name + " =====")
+        // Capture paket sekarang granular per titik aksi (lihat claimEvents/awaitLobby/
+        // topUpOnly/sendYacht), bukan satu file borongan per server — jadi tidak di-reset/
+        // diaktifkan di sini lagi.
         if (!lobbyReport(name)) claimAndNote(name)
         log("Waktu klaim " + name + ": " + ((now() - serverT0) / 1000) + " dtk, " + statLine())
         done.add(name)
@@ -3485,21 +3575,28 @@ object Engine {
         var avatarFails = 0
         // Dibatasi waktu (bukan jumlah putaran), dan tanpa jeda tetap: pengulangan hanya mengikuti pembacaan layar
         val tProf = now()
-        while (now() - tProf < 6000L) {
+        while (now() - tProf < 12000L) {
             alive()
             val s = cap()
             if (isProfile(s)) {
                 prof = s
                 break
             }
-            if (!isLobby(s)) {
-                popups(s)
+            // Tutup popup dulu kalau ada
+            if (darkPopupX(s)) continue
+            if (popups(s)) {
+                sleepMs(600)
                 continue
             }
-            // isLobby=true: tetap tapAvatar walau eventOpen() juga true
-            // (bisa tooltip "Pembaruan Fitur..." di lobby, bukan panel Event sungguhan)
-            if (darkPopupX(s)) continue
+            // Kalau event terbuka (bukan lobby biasa), skip
+            if (eventOpen(s)) {
+                back()
+                sleepMs(400)
+                continue
+            }
+            // Tap avatar — baik lobby maupun layar tidak dikenali (OCR bisa miss keyword lobby)
             tapAvatar(s, avatarFails >= 1 && Matcher.has("avatar"))
+            sleepMs(500)
             var p = cap(R_PROFIL)
             val t0 = now()
             while (!isProfile(p) && now() - t0 < 3000L) {
@@ -3512,7 +3609,7 @@ object Engine {
             }
             if (popups(cap())) continue
             avatarFails++
-            if (avatarFails >= 2) break
+            if (avatarFails >= 4) break
         }
         val p0 = prof ?: throw Stop("Verifikasi usia: menu Profil tidak terbuka")
         readProfileInfo(p0)
@@ -3746,7 +3843,6 @@ object Engine {
 
         status = "Membuka game"
         log("Mulai klaim otomatis. Game: " + gamePkg)
-        PakatKirim.aktifkanTangkap("BukaML") // titik 0: buka ML sampai lobby
         launch()
         sleepS(6.0)
         awaitLobby(240)

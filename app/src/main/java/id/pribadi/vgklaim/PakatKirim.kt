@@ -1,159 +1,302 @@
 package id.pribadi.vgklaim
 
+import android.content.ContentValues
+import android.net.Uri
+import android.provider.MediaStore
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
 /*
- * PakatKirim – logging dan analisis paket MLBB yang tertangkap VPN TUN.
+ * PakatKirim v3 — sinyal tangkap paket MLBB via VPN TUN.
  *
- * Paket dibaca oleh MlbbTcpSession, lalu diteruskan ke sini via logCapture().
- * Hasil log disimpan ke Downloads/VGKlaim/<label>_<timestamp>.txt
- *
- * Opcode MLBB (4 byte BE, bytes 4-7 dari payload setelah IP/TCP header):
- *   7000bbea = KLAIM_HADIAH (VG reward)
- *   7000b3ea = QUERY_STATUS
- *   7000bcea = ACK_KLAIM
- *   7000b0ff = QUERY_LANJUTAN
- *
- * Format paket MLBB: [totalLen:4BE][opcode:4BE][body...]
+ * Perbaikan dari v2:
+ *   - Opcode parsing: setiap paket MLBB [totalLen:4B][opcode:4B][body] di-parse dan
+ *     dicatat opcode-nya (hex) di file capture supaya gampang difilter
+ *   - Packet boundary: TCP chunk bisa mengandung beberapa paket MLBB sekaligus
+ *     (atau satu paket terpecah di dua chunk). Buffer per-arah menangani ini
+ *   - Tail capture: reset() tidak langsung mematikan tangkap tapi memberi grace
+ *     period 800ms supaya response server yang masih in-flight tetap tercatat
+ *   - Marker: event marker ("TAP:xxx", "WAIT:xxx") bisa ditulis ke file capture
+ *     dari Engine/BbcEngine untuk menandai titik aksi UI
+ *   - Session info: IP+port server dicatat di header file capture
+ *   - Packet counter per arah untuk referensi mudah
  */
 object PakatKirim {
 
-    // ----------------------------------------------------------------
-    // State publik
-    // ----------------------------------------------------------------
-    @Volatile var siapTangkap: Boolean = false
+    @Volatile var siapTangkap = false
+        private set
+    @Volatile var labelAktif = ""
         private set
 
-    @Volatile var label: String = "KlaimVG"
-        private set
+    private val lock = Any()
+    private var captureUri: Uri? = null
+    private var captureName: String = ""
+    private val tsFmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
 
-    /** Payload mentah paket klaim yang tertangkap (untuk replay / analisis) */
-    @Volatile var payloadTertangkap: ByteArray? = null
-        private set
+    // Tail capture: waktu reset() dipanggil — tangkap tetap jalan sampai graceMs habis
+    @Volatile private var resetAt = 0L
+    private const val GRACE_MS = 800L
+
+    // Packet counter per arah (reset tiap file baru)
+    private var cntCS = 0
+    private var cntSC = 0
+
+    // Buffer reassembly per arah — MLBB packet bisa terpotong TCP boundary
+    private val bufCS = java.io.ByteArrayOutputStream(8192)
+    private val bufSC = java.io.ByteArrayOutputStream(8192)
+
+    // Timestamp awal capture (untuk relative timestamps di file)
+    private var t0 = 0L
+
+    private fun log(m: String) = AppLog.add("[PakatKirim] $m")
 
     // ----------------------------------------------------------------
-    // Internal
+    // Aktifkan mode tangkap
     // ----------------------------------------------------------------
-    private const val TAG      = "[PakatKirim]"
-    private const val SAVE_DIR = "VGKlaim"
-
-    // Opcode MLBB (bytes 4-7 big-endian)
-    private const val OP_KLAIM  = 0x7000BBEAL
-    private const val OP_QUERY  = 0x7000B3EAL
-    private const val OP_ACK    = 0x7000BCEAL
-
-    @Volatile private var writer: java.io.PrintWriter? = null
-    @Volatile private var captureFile: java.io.File? = null
-
-    var onLog: ((String) -> Unit)? = null
-
-    // ----------------------------------------------------------------
-    // API
-    // ----------------------------------------------------------------
-
-    /**
-     * Aktifkan mode tangkap dengan label (dipanggil sebelum Engine.start).
-     * @param lbl "KlaimVG" / "TopUpDM" / "KirimBBC"
-     */
-    fun aktifkanTangkap(lbl: String = "KlaimVG") {
-        label = lbl
-        payloadTertangkap = null
+    fun aktifkanTangkap(label: String) {
+        labelAktif = label
+        resetAt = 0L
+        synchronized(lock) {
+            if (captureUri == null) {
+                try {
+                    val stempel = tsFmt.format(Date())
+                    val safeLbl = label.replace(" ", "_").replace("/", "-")
+                    val name = "mlbb_capture_${safeLbl}_$stempel.txt"
+                    val ctx = Engine.app
+                    if (ctx != null) {
+                        val cv = ContentValues()
+                        cv.put(MediaStore.Downloads.DISPLAY_NAME, name)
+                        cv.put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                        cv.put(MediaStore.Downloads.RELATIVE_PATH, "Download/VGKlaim")
+                        val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
+                        if (uri != null) {
+                            ctx.contentResolver.openOutputStream(uri, "w")?.use {
+                                it.write(("# MLBB Packet Capture v3 — VPN TUN\n" +
+                                    "# Label: $label\n" +
+                                    "# Waktu: $stempel\n" +
+                                    "# Format: [ARAH][#seq] +SIZE ts=+RELATIVEms op=OPCODE: hex\n" +
+                                    "# Keterangan: op=XXXXXXXX (8 hex digit, big-endian 4 byte opcode MLBB)\n" +
+                                    "#             op=frag (chunk lanjutan dari paket sebelumnya)\n" +
+                                    "#             op=raw (chunk terlalu kecil untuk di-parse / bukan format MLBB)\n" +
+                                    "# Marker: EVENT marker dari Engine/BbcEngine menandai aksi UI\n\n").toByteArray())
+                            }
+                            captureUri = uri
+                            captureName = name
+                            cntCS = 0
+                            cntSC = 0
+                            bufCS.reset()
+                            bufSC.reset()
+                            t0 = System.currentTimeMillis()
+                            log("📁 File capture: Download/VGKlaim/$name")
+                        } else {
+                            log("⚠️ Gagal buat file capture (insert MediaStore null)")
+                        }
+                    }
+                } catch (e: Throwable) {
+                    log("⚠️ Gagal buat file capture: ${e.message}")
+                }
+            }
+        }
         siapTangkap = true
-        bukaFile()
-        log("Mode tangkap aktif — label=$lbl")
+        log("📡 Tangkap aktif — $label")
     }
 
-    /**
-     * Dipanggil oleh MlbbTcpSession setiap ada payload TCP.
-     * @param dir  "C→S" atau "S→C"
-     * @param data raw TCP payload bytes
-     */
+    // ----------------------------------------------------------------
+    // Cek apakah masih boleh capture (termasuk grace period)
+    // ----------------------------------------------------------------
+    private fun isCapturing(): Boolean {
+        if (siapTangkap) return true
+        val r = resetAt
+        if (r > 0 && System.currentTimeMillis() - r < GRACE_MS) return true
+        return false
+    }
+
+    // ----------------------------------------------------------------
+    // Dipanggil MlbbTcpSession untuk setiap chunk data
+    // ----------------------------------------------------------------
     fun logCapture(dir: String, data: ByteArray) {
-        if (!siapTangkap || data.isEmpty()) return
+        if (!isCapturing()) return
+        val ts = System.currentTimeMillis()
+        val relMs = ts - t0
 
-        val ts  = System.currentTimeMillis()
-        val hex = data.joinToString(" ") { "%02x".format(it) }
-        val line = "[$dir] ts=$ts size=${data.size}: $hex"
+        // Parse MLBB packet boundaries dan opcode
+        val packets = parsePackets(dir, data)
 
-        // Tulis ke file
-        try { writer?.println(line); writer?.flush() } catch (_: Exception) {}
+        // AppLog: ringkas
+        val opcodes = packets.joinToString(",") { it.opcodeStr }
+        AppLog.add("[VPN][$dir][${labelAktif}] +${data.size}B ($opcodes)")
 
-        // Tampilkan di log UI (truncated)
-        val preview = hex.take(80) + if (hex.length > 80) "…" else ""
-        AppLog.add("$TAG [$dir] +${data.size}B: $preview")
-        onLog?.invoke(line)
-
-        // Tangkap paket klaim VG dari C→S (opcode 7000bbea atau 7000b3ea)
-        if (dir == "C→S" && data.size >= 8) {
-            val opcode = readOpcode(data)
-            if (opcode == OP_KLAIM || opcode == OP_QUERY) {
-                payloadTertangkap = data.copyOf()
-                siapTangkap = false
-                log("✓ Paket tertangkap! opcode=${opcode.toString(16)} size=${data.size}")
-                log("  File: ${captureFile?.name}")
-            }
+        // File capture: satu baris per MLBB packet (bukan per TCP chunk)
+        synchronized(lock) {
+            try {
+                val uri = captureUri ?: return
+                val ctx = Engine.app ?: return
+                ctx.contentResolver.openOutputStream(uri, "wa")?.use { out ->
+                    for (pkt in packets) {
+                        val seq = if (dir == "C→S") ++cntCS else ++cntSC
+                        val hex = pkt.raw.joinToString(" ") { "%02x".format(it) }
+                        out.write("[$dir][#$seq] +${pkt.raw.size}B ts=+${relMs}ms op=${pkt.opcodeStr}: $hex\n".toByteArray())
+                    }
+                }
+            } catch (_: Throwable) {}
         }
     }
 
-    /** Path absolut file capture saat ini */
-    fun captureFilePath(): String = captureFile?.absolutePath ?: "(belum ada)"
+    // ----------------------------------------------------------------
+    // Parse MLBB packet boundaries dari TCP chunk
+    // Format MLBB: [totalLen:4B BE][opcode:4B BE][body...]
+    // Satu TCP chunk bisa mengandung beberapa paket, atau satu paket
+    // terpecah di beberapa chunk
+    // ----------------------------------------------------------------
+    private data class ParsedPkt(val raw: ByteArray, val opcodeStr: String)
 
-    /**
-     * Reset state untuk sesi klaim baru.
-     */
+    private fun parsePackets(dir: String, data: ByteArray): List<ParsedPkt> {
+        val result = ArrayList<ParsedPkt>()
+        val buf = if (dir == "C→S") bufCS else bufSC
+
+        // Tambah data baru ke buffer
+        buf.write(data)
+        val all = buf.toByteArray()
+        var pos = 0
+
+        while (pos < all.size) {
+            // Butuh minimal 8 byte untuk header (4 len + 4 opcode)
+            if (all.size - pos < 8) {
+                // Sisa: simpan di buffer untuk chunk berikutnya
+                break
+            }
+            val pktLen = readInt32(all, pos)
+            // Sanity check: pktLen harus wajar (8..65536)
+            if (pktLen < 8 || pktLen > 65536) {
+                // Bukan format MLBB atau data corrupt — flush sisa sebagai raw
+                result.add(ParsedPkt(all.copyOfRange(pos, all.size), "raw"))
+                pos = all.size
+                break
+            }
+            if (pos + pktLen > all.size) {
+                // Paket belum lengkap — simpan di buffer untuk chunk berikutnya
+                break
+            }
+            // Paket lengkap
+            val opcode = readInt32(all, pos + 4)
+            val opcodeHex = "%08x".format(opcode)
+            result.add(ParsedPkt(all.copyOfRange(pos, pos + pktLen), opcodeHex))
+            pos += pktLen
+        }
+
+        // Simpan sisa yang belum lengkap ke buffer
+        buf.reset()
+        if (pos < all.size) {
+            buf.write(all, pos, all.size - pos)
+        }
+
+        // Kalau nggak ada paket ter-parse sama sekali (data terlalu kecil), flush sebagai raw
+        if (result.isEmpty() && data.isNotEmpty()) {
+            result.add(ParsedPkt(data, "raw"))
+        }
+
+        return result
+    }
+
+    private fun readInt32(b: ByteArray, off: Int) =
+        (b[off].toInt() and 0xFF shl 24) or (b[off+1].toInt() and 0xFF shl 16) or
+        (b[off+2].toInt() and 0xFF shl 8) or (b[off+3].toInt() and 0xFF)
+
+    // ----------------------------------------------------------------
+    // Event marker — tulis ke file capture dari Engine/BbcEngine
+    // Contoh: PakatKirim.marker("TAP:Konfirmasi")
+    //         PakatKirim.marker("WAIT:lobby")
+    // ----------------------------------------------------------------
+    fun marker(event: String) {
+        if (!isCapturing()) return
+        val relMs = System.currentTimeMillis() - t0
+        synchronized(lock) {
+            try {
+                val uri = captureUri ?: return
+                val ctx = Engine.app ?: return
+                ctx.contentResolver.openOutputStream(uri, "wa")?.use {
+                    it.write("[EVENT] ts=+${relMs}ms $event\n".toByteArray())
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    // ----------------------------------------------------------------
+    // Catat info koneksi server di file capture
+    // ----------------------------------------------------------------
+    fun logServerInfo(serverIp: String, serverPort: Int) {
+        if (!isCapturing()) return
+        synchronized(lock) {
+            try {
+                val uri = captureUri ?: return
+                val ctx = Engine.app ?: return
+                ctx.contentResolver.openOutputStream(uri, "wa")?.use {
+                    it.write("# Server: $serverIp:$serverPort\n".toByteArray())
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    // ----------------------------------------------------------------
+    // Reset — grace period 800ms supaya response in-flight tetap tercatat
+    // ----------------------------------------------------------------
     fun reset() {
-        tutupFile()
-        siapTangkap = false
-        payloadTertangkap = null
-        label = "KlaimVG"
-        log("State di-reset")
-    }
-
-    // ----------------------------------------------------------------
-    // File log di Downloads/VGKlaim/
-    // ----------------------------------------------------------------
-    private fun bukaFile() {
-        try {
-            tutupFile()
-            // Android 10+ (API 29+): getExternalFilesDir tidak butuh permission apapun.
-            // Android ≤9: pakai public Downloads (WRITE_EXTERNAL_STORAGE sudah ada di manifest maxSdk=28).
-            val appCtx = Engine.app
-            val dir = if (appCtx != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                java.io.File(appCtx.getExternalFilesDir(null), SAVE_DIR)
-            } else {
-                java.io.File(
-                    android.os.Environment.getExternalStoragePublicDirectory(
-                        android.os.Environment.DIRECTORY_DOWNLOADS
-                    ),
-                    SAVE_DIR
-                )
+        if (siapTangkap) {
+            siapTangkap = false
+            resetAt = System.currentTimeMillis()
+            // Flush buffer sisa (incomplete packets)
+            synchronized(lock) {
+                flushBuf("C→S", bufCS)
+                flushBuf("S→C", bufSC)
             }
-            dir.mkdirs()
-            val ts = java.text.SimpleDateFormat(
-                "yyyyMMdd_HHmmss", java.util.Locale.getDefault()
-            ).format(java.util.Date())
-            val f = java.io.File(dir, "${label}_$ts.txt")
-            writer = java.io.PrintWriter(java.io.FileWriter(f, true))
-            captureFile = f
-            log("Log → ${f.absolutePath}")
-        } catch (e: Exception) {
-            log("Gagal buka file log: ${e.message}")
+        } else {
+            resetAt = 0L
         }
+        labelAktif = ""
+        synchronized(lock) {
+            // Jangan null-kan captureUri selama grace period — logCapture masih butuh
+            if (resetAt == 0L) {
+                captureUri = null
+                captureName = ""
+            } else {
+                // Schedule null setelah grace
+                val uri = captureUri
+                if (uri != null) {
+                    Thread {
+                        Thread.sleep(GRACE_MS + 50)
+                        synchronized(lock) {
+                            if (!siapTangkap) {
+                                captureUri = null
+                                captureName = ""
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+                }
+            }
+        }
+        log("State di-reset (grace ${GRACE_MS}ms)")
     }
 
-    private fun tutupFile() {
-        try { writer?.close() } catch (_: Exception) {}
-        writer = null
+    // Flush sisa buffer yang belum jadi paket lengkap
+    private fun flushBuf(dir: String, buf: java.io.ByteArrayOutputStream) {
+        if (buf.size() == 0) return
+        val leftover = buf.toByteArray()
+        buf.reset()
+        try {
+            val uri = captureUri ?: return
+            val ctx = Engine.app ?: return
+            val relMs = System.currentTimeMillis() - t0
+            val hex = leftover.joinToString(" ") { "%02x".format(it) }
+            val seq = if (dir == "C→S") ++cntCS else ++cntSC
+            ctx.contentResolver.openOutputStream(uri, "wa")?.use {
+                it.write("[$dir][#$seq] +${leftover.size}B ts=+${relMs}ms op=flush: $hex\n".toByteArray())
+            }
+        } catch (_: Throwable) {}
     }
 
     // ----------------------------------------------------------------
-    // Parse opcode dari payload MLBB: bytes [4..7] big-endian
+    // Nama file capture aktif (kosong jika belum ada)
     // ----------------------------------------------------------------
-    private fun readOpcode(d: ByteArray): Long {
-        if (d.size < 8) return 0L
-        return ((d[4].toLong() and 0xFF) shl 24) or
-               ((d[5].toLong() and 0xFF) shl 16) or
-               ((d[6].toLong() and 0xFF) shl 8) or
-               (d[7].toLong() and 0xFF)
-    }
-
-    private fun log(m: String) = AppLog.add("$TAG $m")
+    fun captureFilePath(): String? = synchronized(lock) { if (captureName.isEmpty()) null else "Download/VGKlaim/$captureName" }
 }

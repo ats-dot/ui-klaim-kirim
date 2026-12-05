@@ -27,7 +27,10 @@ android {
     }
 
     buildTypes {
-        release { isMinifyEnabled = false }
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -36,8 +39,16 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 
+configurations.all {
+    resolutionStrategy {
+        force("com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict-with-guava")
+    }
+}
+
 dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.android.gms:play-services-tasks:18.2.0")
-    implementation("com.github.luben:zstd-jni:1.5.5-11@aar")
+    implementation("com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict-with-guava")
+    // Zstd decompression — untuk parse S→C bundle yang berisi 7000a7f9 / 7000b29c
+    implementation("com.github.luben:zstd-jni:1.5.7-9@aar")
 }

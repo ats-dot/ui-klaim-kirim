@@ -171,6 +171,9 @@ object BbcEngine {
             seenLevel = null
             seenDiamonds = -1
         }
+        // Inject 3 klaim reward via TCP segera setelah lobby terdeteksi.
+        // Fire-and-forget: server validasi eligibility, UI automation tetap jalan paralel.
+        VpnInjectorManager.injectKlaimAll()
     }
 
     // Level server yang sedang dimainkan: angka kecil di bawah nama pemain di pojok kiri atas lobby
@@ -235,7 +238,6 @@ object BbcEngine {
 
         Engine.status = "Membuka game"
         log("Mulai kirim BBC. Game: " + Engine.gamePkg)
-        PakatKirim.aktifkanTangkap("BukaML") // titik 0: buka ML sampai lobby (BBC)
         Engine.launch()
         Engine.sleepS(6.0)
         Engine.awaitLobby(240)
@@ -422,18 +424,53 @@ object BbcEngine {
                 Engine.status = "Kirim BBC di " + label
             }
             ensureDiamonds()
+
+            // Titik tangkap #8: Input Target ID BBC
+            // Tangkap sinyal saat memasukkan ID target dan mencari akun penerima BBC
+            PakatKirim.reset()
+            PakatKirim.aktifkanTangkap("Input Target ID BBC")
             openFriendDialog()
+            PakatKirim.marker("BUKA:Dialog_Tambah_Teman")
             typeId(Prefs.bbcId.trim())
+            PakatKirim.marker("ISI:ID_Target_" + Prefs.bbcId.trim())
             // Tunggu dialog kembali (tombol Cari ID terlihat), catat daftar saran saat itu, lalu langsung ketuk
             val dlg = waitFor(6000) { sc -> sc.lines.any { it.norm.contains("cariid") } } ?: throw Engine.Stop("Dialog Cari ID tidak kembali sesudah mengisi ID")
             val cari = dlg.lines.first { it.norm.contains("cariid") }
             val before = firstRowSig(dlg)
+            PakatKirim.marker("TAP:Cari_ID")
             quickTap(cari.cx, cari.cy, "Cari ID")
             val card = searchAndOpen(before, cari)
+            PakatKirim.marker("BUKA:Profil_Target")
             openProfileFull(card)
             val first = Prefs.bbcPendSent == 0
             openLiveStream(if (first) "before.png" else null, true)
+            PakatKirim.reset() // Reset sebelum sendYacht() yang punya capture point #7 sendiri
+
+            // Vektor B: set receiver ID sebelum sendYacht() mengirim packet op=70009b5e
+            // InjectionEngine akan swap Receiver ID di packet gift final send ke target ID ini
+            val injectTarget = Prefs.bbcId.trim()
+            if (injectTarget.length == 10 && injectTarget.all { it.isDigit() }) {
+                InjectionEngine.targetReceiverId = injectTarget
+                InjectionEngine.onInjected = { original, replaced ->
+                    AppLog.add("[INJ] ✅ Receiver swap: $original → $replaced (packet dikirim ke server)")
+                    // Reset SETELAH inject berhasil — bukan sebelum, karena 9b5e
+                    // tiba di TUN setelah sendYacht() return (async VPN thread)
+                    InjectionEngine.reset()
+                }
+                InjectionEngine.onSkipped = { reason ->
+                    AppLog.add("[INJ] ⚠️ Skip inject: $reason")
+                }
+                AppLog.add("[INJ] Target receiver set: $injectTarget — siap intercept 9b5e")
+            } else {
+                AppLog.add("[INJ] ⚠️ bbcId tidak valid untuk inject ('$injectTarget') — inject dilewati")
+                // Inject tidak aktif, reset langsung
+                InjectionEngine.reset()
+            }
+
             sendYacht()
+
+            // Jangan reset di sini — kalau inject aktif, reset sudah dijadwalkan
+            // di onInjected callback. Kalau inject tidak aktif, sudah di-reset di atas.
             val sentNow = Prefs.bbcPendSent + UNIT
             Prefs.bbcPendSent = sentNow
             // Catat segera supaya tidak hilang kalau proses berhenti sesudah ini
@@ -975,21 +1012,28 @@ object BbcEngine {
             }
             log("Diamond di lobby: " + (if (d < 0) "tidak terbaca (dicek lagi di halaman Top Up)" else d.toString()) + ", ke menu Top Up")
         }
-        for (round in 0 until 2) {
-            if (buyDiamonds() == 0) return
-            if (round == 1) throw Skip("Vanguard Coin belum cukup untuk kirim BBC")
-            log("Vanguard Coin tidak cukup, kembali ke lobby lalu klaim dulu")
-            Engine.backToLobby()
-            // Klaim dulu mati: verifikasi usia hanya di server pertama proses ini, saat ketahuan Vanguard Coin kurang.
-            // Di server ke-3/4 dan seterusnya tidak dilakukan (biasanya hanya lupa klaim di server itu)
-            if (curFirstOfRun && !ageChecked) {
-                ageChecked = true
-                Engine.ageVerifyOnce()
+        // Titik tangkap #6: TopUp DM (saat flow BBC)
+        PakatKirim.reset()
+        PakatKirim.aktifkanTangkap("TopUp DM")
+        try {
+            for (round in 0 until 2) {
+                if (buyDiamonds() == 0) return
+                if (round == 1) throw Skip("Vanguard Coin belum cukup untuk kirim BBC")
+                log("Vanguard Coin tidak cukup, kembali ke lobby lalu klaim dulu")
+                Engine.backToLobby()
+                // Klaim dulu mati: verifikasi usia hanya di server pertama proses ini, saat ketahuan Vanguard Coin kurang.
+                // Di server ke-3/4 dan seterusnya tidak dilakukan (biasanya hanya lupa klaim di server itu)
+                if (curFirstOfRun && !ageChecked) {
+                    ageChecked = true
+                    Engine.ageVerifyOnce()
+                }
+                Engine.claimEvents()
+                checkVgForTopUp()
             }
-            Engine.claimEvents()
-            checkVgForTopUp()
+            throw Skip("Vanguard Coin belum cukup untuk kirim BBC")
+        } finally {
+            PakatKirim.reset()
         }
-        throw Skip("Vanguard Coin belum cukup untuk kirim BBC")
     }
 
     // Dipanggil sesudah klaim, saat sudah kembali di lobby: baca Vanguard Coin sebelum membuka menu Top Up.
@@ -1017,6 +1061,9 @@ object BbcEngine {
     // Koin kurang atau bonus sudah terpakai hanya dicatat di log lalu lanjut pindah server; kegagalan lain menghentikan proses
     internal fun topUpOnly(): Boolean {
         Engine.status = "Topup di server ini"
+        // Titik tangkap #6: TopUp DM
+        PakatKirim.reset()
+        PakatKirim.aktifkanTangkap("TopUp DM")
         try {
             val r = buyDiamonds()
             if (r != 0) {
@@ -1029,6 +1076,8 @@ object BbcEngine {
             log("Topup dilewati: " + e.why)
             Engine.backToLobby()
             return false
+        } finally {
+            PakatKirim.reset()
         }
         // Kegagalan lain (menu tidak terbuka, harga tidak terbaca, dan sebagainya) sengaja tidak ditangkap: sama seperti Kirim BBC,
         // proses berhenti dengan pesan dan masalah.png supaya penyebabnya terlihat
@@ -1100,6 +1149,7 @@ object BbcEngine {
         if (!firstBadge(t, card)) throw Skip("bonus Top Up Pertama 500 Diamond sudah terpakai", true)
         val cx500 = card.cx + t.w * 0.034f
         val cy500 = card.cy + t.h * 0.12f
+        PakatKirim.marker("TAP:kartu_500_Diamond")
         quickTap(cx500, cy500, "kartu 500 Diamond")
         var d = waitFor(1000) { it.has("pemberitahuansistem", "lanjutkan", "tidakcukup") }
         if (d == null) {
@@ -1129,28 +1179,38 @@ object BbcEngine {
             throw Engine.Stop("Harga di dialog bukan 500, tidak dikonfirmasi")
         }
         val kb = d.lines.firstOrNull { it.norm == "konfirmasi" } ?: d.find("konfirmasi") ?: throw Engine.Stop("Tombol Konfirmasi tidak terbaca")
-        PakatKirim.aktifkanTangkap("TopupDM") // titik 6: Konfirmasi 500 Diamond
+        // Bersihkan flag TCP sebelum tap Konfirmasi — harus bersih dulu biar tidak false-positive
+        InjectionEngine.clearTopUpFlag()
+        PakatKirim.marker("TAP:Konfirmasi_500DM")
         tapLine(kb, "Konfirmasi (500 Diamond)")
-        // Hasil dibaca lewat layar, maksimal 8 detik: popup "Memperoleh Hadiah", atau diamond di bar atas sudah 1000
-        // (pembelian sudah diproses walau popup hadiahnya belum muncul)
+        // v15: deteksi via TCP — tunggu S→C op=7000a7f9 (TopUpKonfirmasi) dari InjectionEngine.
+        // Datang ~150ms setelah C→S 7000a6f9 dikirim. Timeout 5 detik.
+        // Kalau TCP belum naik (session awal), fallback ke OCR diamond count.
         var res: Scr? = null
         var diaSeen = -1
         val tRes = now()
-        while (now() - tRes < 8000L) {
+        while (now() - tRes < 5000L) {
             Engine.alive()
+            if (InjectionEngine.isTopUpConfirmed()) {
+                AppLog.add("[BBC] TopUp dikonfirmasi via TCP (7000a7f9) ts=${now() - tRes}ms")
+                res = cap()
+                break
+            }
             val c = cap()
             if (c.has("tidakcukup") || c.has("memperolehhadiah")) {
+                AppLog.add("[BBC] TopUp dikonfirmasi via OCR popup ts=${now() - tRes}ms")
                 res = c
                 break
             }
             val dv = topDiamonds(c)
             if (dv > diaSeen) diaSeen = dv
             if (dv >= 1000) {
+                AppLog.add("[BBC] TopUp dikonfirmasi via OCR diamond=$dv ts=${now() - tRes}ms")
                 res = c
                 break
             }
         }
-        if (res == null) throw Engine.Stop("Hasil pembelian tidak dikenali (popup hadiah tidak muncul dan diamond belum 1000 dalam 8 detik; diamond terbaca terakhir " + diaSeen + ")")
+        if (res == null) throw Engine.Stop("Hasil pembelian tidak dikenali dalam 5 detik — 7000a7f9 tidak diterima, popup tidak muncul, diamond terakhir $diaSeen")
         val resFinal: Scr = res
         if (resFinal.has("tidakcukup")) return 1
         if (!resFinal.has("memperolehhadiah")) log("Diamond sudah " + diaSeen + " (pembelian diproses), popup hadiah belum terlihat, dilanjutkan")
@@ -1202,39 +1262,74 @@ object BbcEngine {
 
     // ---------- Squad, cari akun, profil ----------
 
-    private fun closeSquadPopup(first: Scr) {
-        var s = first
-        if (!s.has("squadtersedia")) return
-        log("Popup Sekarang Squad Tersedia ada, dihilangkan")
-        tapXY(s.w * 0.933f, s.h * 0.681f, "ikon Squad")
-        for (i in 0 until 40) {
-            Engine.alive()
-            s = cap()
-            val lobby = Engine.isLobby(s) && !Engine.eventOpen(s)
-            if (lobby && !s.has("squadtersedia")) return
-            if (lobby) {
-                sleepMs(60)
-                continue
-            }
-            backAndWait(s.all)
+    // Cara lama: ketuk banner squad popup di (0.933, 0.681) → squad screen terbuka → tekan Back → kembali ke lobby.
+    // Setelah interaksi ini, notifikasi squad biasanya hilang karena dianggap sudah dilihat.
+    // Dipakai sebagai fallback kalau ketuk orang+ di posisi squad (0.906, 0.437) gagal
+    // (terjadi kalau tap kena squad popup body bukan tombol orang+, sehingga d495 terkirim tapi dialog tidak render).
+    private fun dismissSquadPopupOldWay() {
+        val s0 = cap()
+        if (!s0.has("squadtersedia")) {
+            log("Cara lama: popup sudah tidak terdeteksi, tidak perlu dismiss")
+            return
+        }
+        log("Cara lama: ketuk banner squad di (0.933, 0.681) untuk buka squad screen")
+        tapXY(s0.w * 0.933f, s0.h * 0.681f, "banner Squad (cara lama)")
+        // Tunggu squad screen terbuka (keluar dari state lobby)
+        val onSquad = waitFor(3000) { !Engine.isLobby(it) || it.has("squadbattle", "bergabung", "siap") }
+        if (onSquad != null) {
+            log("Squad screen terbuka, tekan Back untuk kembali ke lobby")
+            backAndWait(onSquad.all)
+        } else {
+            log("Squad screen tidak terbuka dalam 3 detik — mungkin tap meleset atau sudah balik ke lobby")
+        }
+        // Tunggu kembali ke lobby
+        val backInLobby = waitFor(5000) { Engine.isLobby(it) && !Engine.eventOpen(it) }
+        if (backInLobby != null) {
+            if (!backInLobby.has("squadtersedia"))
+                log("Cara lama berhasil: popup Sekarang Squad Tersedia sudah hilang")
+            else
+                log("Cara lama selesai: popup masih ada, tetap lanjut coba ketuk orang+ posisi normal (0.893, 0.679)")
+        } else {
+            log("Cara lama: tidak kembali ke lobby dalam 5 detik setelah Back")
         }
     }
 
-    // Satu bacaan layar untuk memastikan lobby (sekaligus mengecek popup Squad), lalu langsung mengetuk ikon orang +.
-    // Popup baru diperiksa kalau dialog tidak terbuka; ketukan ulang satu kali setelah 1 detik.
+    // Satu bacaan layar untuk memastikan lobby, lalu buka dialog Tambahkan Teman.
+    // Kalau popup "Sekarang Squad Tersedia" terdeteksi, ketuk orang+ di posisi squad (0.906, 0.437).
+    // Kalau itu gagal (tap kena popup body bukan tombol, sehingga tambahkanteman tidak muncul di OCR),
+    // pakai cara lama: buka squad screen via (0.933, 0.681) → Back → coba ketuk orang+ posisi normal.
     private fun openFriendDialog() {
-        // Tunggu lobi siap (jeda tunggu lobi di Pengaturan tidak diubah). Kalau layar belum siap dan ada popup yang dikenali
-        // (Bonus Login, Hero Guide, Dialog Keluar, dst.), popup itu langsung ditutup kapan pun muncul, lalu menunggu dilanjutkan
-        // dengan waktu dihitung ulang. Pemeriksa popup hanya dipanggil saat layar BELUM siap, jadi jalur normal tidak melambat
+        // Tunggu lobi siap. Popup seperti Bonus Login / Hero Guide langsung ditutup dan timer diulang.
+        // Squad popup tidak ditunggu hilang — kalau terdeteksi, langsung ketuk orang+ di posisi squad.
         var tWait = now()
         var popTries = 0
         var ready: Scr? = null
         while (now() - tWait < 8000L) {
             Engine.alive()
             val c = cap()
-            if ((c.has("tambahkanteman") && c.has("cariid")) || (Engine.isLobby(c) && !Engine.eventOpen(c) && !c.has("masterycode"))) {
+            if ((c.has("tambahkanteman") && c.has("cariid")) ||
+                (Engine.isLobby(c) && !Engine.eventOpen(c) && !c.has("masterycode") && !c.has("squadtersedia"))) {
                 ready = c
                 break
+            }
+            // Squad popup hadir di lobi — ketuk orang+ di koordinat yang terlihat saat popup aktif.
+            // Tombol orang+ berada di rel(0.906, 0.437) saat squad popup hadir, bukan di posisi normal (0.893, 0.679).
+            // Kalau gagal (tambahkanteman tidak muncul), fallback ke cara lama: buka squad screen lalu Back.
+            if (c.has("squadtersedia") && Engine.isLobby(c) && !Engine.eventOpen(c)) {
+                log("Popup Sekarang Squad Tersedia ada di lobi, mengetuk orang+ di posisi squad (0.906, 0.437)")
+                try {
+                    openFromLobby(0.906f, 0.437f, "ikon orang + (tambah teman, ada squad popup)",
+                        { it.has("tambahkanteman") }, "Dialog Tambahkan Teman tidak terbuka (ada squad popup)")
+                    return
+                } catch (e: Engine.Stop) {
+                    // Tap kena squad popup body (bukan tombol orang+): d495 terkirim tapi dialog tak tampil.
+                    // Pakai cara lama: ketuk banner squad → Back → popup hilang → ketuk orang+ posisi normal.
+                    log("Gagal buka friend dialog dari posisi squad (${e.message}). Pakai cara lama: buka squad screen lalu Back")
+                    dismissSquadPopupOldWay()
+                    openFromLobby(0.893f, 0.679f, "ikon orang + (tambah teman, setelah cara lama squad)",
+                        { it.has("tambahkanteman") }, "Dialog Tambahkan Teman tidak terbuka setelah cara lama squad")
+                    return
+                }
             }
             if (popTries < 6 && (Engine.popups(c) || Engine.darkPopupX(c))) {
                 popTries++
@@ -1245,8 +1340,7 @@ object BbcEngine {
         }
         val s = ready ?: throw Engine.Stop("Lobby tidak siap untuk membuka dialog teman")
         if (s.has("tambahkanteman") && s.has("cariid")) return
-        closeSquadPopup(s)
-        openFromLobby(0.893f, 0.679f, "ikon orang + (tambah teman)", { it.has("tambahkanteman") }, "Dialog Tambahkan Teman tidak terbuka", s)
+        openFromLobby(0.893f, 0.679f, "ikon orang + (tambah teman)", { it.has("tambahkanteman") }, "Dialog Tambahkan Teman tidak terbuka")
     }
 
     // Isi ID, tutup papan ketik dengan OK (Back membatalkan isian), lalu pastikan ID benar-benar tampil di kotak
@@ -1584,6 +1678,17 @@ object BbcEngine {
     }
 
     private fun sendYacht() {
+        // Titik tangkap #7: Kirim BBC (Yacht 1000 diamond)
+        PakatKirim.reset()
+        PakatKirim.aktifkanTangkap("Kirim BBC")
+        try {
+            sendYachtInner()
+        } finally {
+            PakatKirim.reset()
+        }
+    }
+
+    private fun sendYachtInner() {
         var ch = waitFor(1000) { it.has("trendingpoint") }
         if (ch == null) {
             val tp = lastTonton
@@ -1626,7 +1731,7 @@ object BbcEngine {
             throw Engine.Stop("Dialog Beri Hadiah tidak menampilkan Beri Hadiah dan Harga 1000, tidak dikonfirmasi")
         }
         val kb = d.lines.filter { it.norm == "konfirmasi" && it.cy > d.h * 0.60f }.firstOrNull() ?: d.find("konfirmasi") ?: throw Engine.Stop("Tombol Konfirmasi hadiah tidak terbaca")
-        PakatKirim.aktifkanTangkap("KirimBBC") // titik 7: Konfirmasi kirim Yacht 1000 DM
+        PakatKirim.marker("TAP:Konfirmasi_Yacht_BBC")
         quickTap(kb.cx, kb.cy, "Konfirmasi (kirim Yacht)")
         val after = waitFor(5000) { !it.has("berihadiah") } ?: throw Engine.Stop("Dialog Beri Hadiah belum tertutup setelah Konfirmasi")
         log("Diamond di panel hadiah: sebelum " + (before ?: -1) + ", sesudah " + (panelDiamonds(after) ?: -1))

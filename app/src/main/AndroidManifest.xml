@@ -36,11 +36,6 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".LogJaringanActivity"
-            android:exported="false"
-            android:label="Log Jaringan MLBB" />
-
         <service
             android:name=".KeepAliveService"
             android:exported="false"
@@ -66,10 +61,14 @@
         <service
             android:name=".MlbbVpnService"
             android:exported="false"
+            android:foregroundServiceType="specialUse"
             android:permission="android.permission.BIND_VPN_SERVICE">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="intercept MLBB game traffic via local VPN" />
         </service>
 
     </application>
