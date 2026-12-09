@@ -173,7 +173,8 @@ object BbcEngine {
         }
         // Inject 3 klaim reward via TCP segera setelah lobby terdeteksi.
         // Fire-and-forget: server validasi eligibility, UI automation tetap jalan paralel.
-        VpnInjectorManager.injectKlaimAll()
+        // Hanya di mode 0 (VG Klaim). Mode 1 (BBC Kirim) tidak perlu klaim di sini.
+        if (Engine.mode == 0) VpnInjectorManager.injectKlaimAll()
     }
 
     // Level server yang sedang dimainkan: angka kecil di bawah nama pemain di pojok kiri atas lobby
@@ -1113,6 +1114,48 @@ object BbcEngine {
     }
 
     private fun buyDiamonds(): Int {
+        // v28: kalau semua template TCP top-up ada (open+charge+buy), inject full sequence tanpa UI.
+        // MLBB akan freeze saat inject (normal), tidak perlu UI — cukup tunggu 7000a39c.
+        // injectTopupSequence() kirim 7000a19a → 7000cf63×4 → 7000a6f9 (4 charge, sesuai PCAP).
+        // v31: cek Prefs.viaTcp — kalau OFF, selalu pakai UI (sambil capture template).
+        if (Prefs.viaTcp && VpnInjectorManager.hasTopupTemplates()) {
+            log("TopUp via TCP sequence (template tersedia, skip UI)")
+            InjectionEngine.clearTopUpFlag()
+            val injected = VpnInjectorManager.injectTopupSequence()
+            if (injected) {
+                var diaTcp = -1
+                val tTcp = now()
+                var tcpOk = false
+                while (now() - tTcp < 15_000L) {
+                    Engine.alive()
+                    if (InjectionEngine.isTopUpConfirmed()) {
+                        AppLog.add("[BBC] TopUp TCP dikonfirmasi (7000a39c) ts=${now()-tTcp}ms")
+                        tcpOk = true
+                        break
+                    }
+                    val c = cap()
+                    val dv = topDiamonds(c)
+                    if (dv > diaTcp) diaTcp = dv
+                    if (dv >= 1000 || c.has("memperolehhadiah")) {
+                        AppLog.add("[BBC] TopUp TCP dikonfirmasi via OCR diamond=$dv ts=${now()-tTcp}ms")
+                        tcpOk = true
+                        break
+                    }
+                    if (c.has("tidakcukup") || c.has("tidakberhasil") || c.has("gagal")) {
+                        AppLog.add("[BBC] TopUp TCP: popup gagal terdeteksi ts=${now()-tTcp}ms")
+                        return 1
+                    }
+                    Thread.sleep(200)
+                }
+                if (tcpOk) {
+                    log("TopUp berhasil via TCP, diamond terakhir $diaTcp")
+                    return 0
+                }
+                // Timeout — server mungkin butuh game state top-up, fallback ke UI
+                log("TopUp TCP 15s timeout, fallback ke UI navigation")
+            }
+        }
+
         var t = openFromLobby(0.730f, 0.054f, "tanda + di lobby (Top Up)", { isTopUp(it) }, "Menu Top Up tidak terbuka")
         // Pengaman: bar atas halaman Top Up menampilkan diamond dengan jelas. Kalau sudah 1000 atau lebih (bacaan di lobi salah),
         // tidak ada yang dibeli dan server tidak dianggap terpakai
@@ -1179,20 +1222,33 @@ object BbcEngine {
             throw Engine.Stop("Harga di dialog bukan 500, tidak dikonfirmasi")
         }
         val kb = d.lines.firstOrNull { it.norm == "konfirmasi" } ?: d.find("konfirmasi") ?: throw Engine.Stop("Tombol Konfirmasi tidak terbaca")
-        // Bersihkan flag TCP sebelum tap Konfirmasi — harus bersih dulu biar tidak false-positive
+        // Bersihkan flag TCP sebelum konfirmasi — harus bersih dulu biar tidak false-positive
         InjectionEngine.clearTopUpFlag()
-        PakatKirim.marker("TAP:Konfirmasi_500DM")
-        tapLine(kb, "Konfirmasi (500 Diamond)")
-        // v15: deteksi via TCP — tunggu S→C op=7000a7f9 (TopUpKonfirmasi) dari InjectionEngine.
-        // Datang ~150ms setelah C→S 7000a6f9 dikirim. Timeout 5 detik.
-        // Kalau TCP belum naik (session awal), fallback ke OCR diamond count.
+        // v28: kalau template charge+buy ada, inject 7000cf63×4 + 7000a6f9 via TCP (tidak tap UI).
+        // UI sudah buka layar TopUp → 7000a19a sudah dikirim alami → JANGAN inject Open lagi.
+        // hasTopupConfirmTemplates() cukup cek charge+buy saja (bukan Open).
+        // Run pertama (template belum ada): tap UI → 7000cf63 & 7000a6f9 dicapture → run berikutnya TCP.
+        // v32: gated by Prefs.viaTcp — kalau Via TCP off, selalu tap UI meskipun template sudah ada.
+        val useTcpKonfirmasi = Prefs.viaTcp && VpnInjectorManager.hasTopupConfirmTemplates()
+        if (useTcpKonfirmasi) {
+            log("Konfirmasi TopUp via TCP (7000cf63×4 + 7000a6f9, skip UI tap)")
+            VpnInjectorManager.injectTopupConfirm() // hanya Charge×4 + Buy, Open sudah via UI
+        } else {
+            PakatKirim.marker("TAP:Konfirmasi_500DM")
+            tapLine(kb, "Konfirmasi (500 Diamond)")  // UI tap → capture template untuk run berikutnya
+        }
+        // v26: deteksi via TCP — tunggu S→C op=7000a39c (TopUpKonfirmasi) dari InjectionEngine.
+        // Root cause timeout: game session port 10003 IDLE selama TopUp UI aktif (MLBB freeze
+        // game traffic saat IAP). 7000a39c baru tiba setelah sesi aktif kembali (balik ke lobby).
+        // Timeout dinaikkan ke 10 detik. Kalau masih timeout, asumsikan berhasil (Konfirmasi
+        // sudah ditap → server sudah proses) dan lanjut, kecuali ada popup error eksplisit.
         var res: Scr? = null
         var diaSeen = -1
         val tRes = now()
-        while (now() - tRes < 5000L) {
+        while (now() - tRes < 10_000L) {
             Engine.alive()
             if (InjectionEngine.isTopUpConfirmed()) {
-                AppLog.add("[BBC] TopUp dikonfirmasi via TCP (7000a7f9) ts=${now() - tRes}ms")
+                AppLog.add("[BBC] TopUp dikonfirmasi via TCP (7000a39c) ts=${now() - tRes}ms")
                 res = cap()
                 break
             }
@@ -1210,7 +1266,23 @@ object BbcEngine {
                 break
             }
         }
-        if (res == null) throw Engine.Stop("Hasil pembelian tidak dikenali dalam 5 detik — 7000a7f9 tidak diterima, popup tidak muncul, diamond terakhir $diaSeen")
+        if (res == null) {
+            // 10 detik habis — game session mungkin idle selama IAP, 7000a39c belum tiba.
+            // Cek satu kali lagi; kalau layar tidak ada error eksplisit, lanjut (asumsi berhasil).
+            val finalScr = cap()
+            if (finalScr.has("tidakcukup") || finalScr.has("tidakberhasil") || finalScr.has("gagal")) {
+                throw Engine.Stop("Pembelian gagal: popup error terdeteksi setelah timeout 10 detik")
+            }
+            if (finalScr.has("memperolehhadiah")) {
+                AppLog.add("[BBC] TopUp dikonfirmasi via OCR (terlambat, 10s) diamond terakhir $diaSeen")
+                res = finalScr
+            } else {
+                // Tidak ada error, tidak ada popup sukses — game session idle selama IAP.
+                // Konfirmasi sudah ditap → server sudah proses. Lanjut.
+                AppLog.add("[BBC] TopUp: 10s timeout, 7000a39c tidak terdeteksi (sesi idle IAP) — asumsi berhasil. diamond terakhir $diaSeen")
+                res = finalScr
+            }
+        }
         val resFinal: Scr = res
         if (resFinal.has("tidakcukup")) return 1
         if (!resFinal.has("memperolehhadiah")) log("Diamond sudah " + diaSeen + " (pembelian diproses), popup hadiah belum terlihat, dilanjutkan")

@@ -476,10 +476,40 @@ object Engine {
 
     internal fun tapLine(l: Line, why: String) = tapXY(l.cx, l.cy, why)
 
+    // v27: tap tanpa stepWait — untuk dismiss cepat (tutup X, back dari popup)
+    internal fun tapXYFast(x: Float, y: Float, why: String) {
+        alive()
+        log("Ketuk (fast): $why @${x.toInt()},${y.toInt()}")
+        val svc = ClaimService.inst
+        if (svc == null) {
+            log("KETUKAN GAGAL ($why): aksesibilitas mati")
+            return
+        }
+        var ok = svc.tap(x, y)
+        if (!ok && svc.lastGestureFail != "timeout") {
+            sleepMs(200)
+            ok = svc.tap(x, y)
+        }
+        if (!ok) log("KETUKAN GAGAL ($why): ${svc.lastGestureFail}")
+        lastTapX = x; lastTapY = y; lastTapT = now(); lastTapWhy = why; lastActive = now()
+        // Tidak ada stepWait() — caller bertanggung jawab menunggu jika perlu
+    }
+
     internal fun back() {
         ClaimService.inst?.back()
         lastActive = now()
         stepWait()
+    }
+
+    /**
+     * v27: Back tanpa stepWait — untuk dismissal cepat (kembali dari popup, ketuk X).
+     * Digunakan saat kita tidak perlu menunggu animasi selesai sebelum aksi berikutnya
+     * (misalnya setelah konfirmasi TCP, atau ketika polling OCR yang mendeteksi perubahan).
+     */
+    internal fun backFast() {
+        ClaimService.inst?.back()
+        lastActive = now()
+        // Tidak ada stepWait() — caller bertanggung jawab menunggu jika perlu
     }
 
     internal fun doSwipe(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long, why: String) {
@@ -741,7 +771,7 @@ object Engine {
             log("Template X cocok di titik yang sama berulang kali tanpa menutup apa pun. X diabaikan 60 detik (template X mungkin terlalu longgar, potong ulang lebih rapat).")
             return false
         }
-        tapXY(x.x, x.y, "tutup X")
+        tapXYFast(x.x, x.y, "tutup X") // v27: fast, tidak ada stepWait
         return true
     }
 
@@ -849,7 +879,8 @@ object Engine {
         if (s.has("pilihhero") && closePilihHero(s)) return true
         if (s.has("bonuslogin") && !eventOpen(s) && !isLobby(s)) {
             log("Layar Bonus Login 9 Hari muncul, ditutup tanpa klaim")
-            if (flip++ % 2 == 0) tapArrow(s) else back()
+            // v27: backFast() — tidak ada stepWait, respon lebih cepat
+            if (flip++ % 2 == 0) tapArrow(s) else backFast()
             return true
         }
         // Popup "Bintang Keberuntungan (Super)" / penawaran khusus: judul di bagian atas, atau tulisan "Penawaran khusus" di
@@ -1011,7 +1042,7 @@ object Engine {
                 val full = cap()
                 if (full.has("bonuslogin") && !isLobby(full)) {
                     log("Layar Bonus Login 9 Hari terdeteksi sebelum lobby, menutup dengan Back")
-                    back()
+                    backFast() // v27: backFast() — tidak ada stepWait
                     loadSeen = true
                     sleepMs(600)
                     continue
@@ -2687,8 +2718,11 @@ object Engine {
     private var eventShotDone = false
 
     // Layar penuh: popup promo ("Hadiah Top Up Pertama", "Top Up Sekarang") atau dialog "Pilih Hero", atau sudah kembali ke lobi
-    private fun eventScreenLost(f: Scr): Boolean =
-        f.has("topuppertama", "topupsekar", "pilihhero", "bintangkeberuntungan", "penawarankhusus") || (isLobby(f) && !eventOpen(f))
+    // v33: toko Top Up (keuntungantopup / diamondpass) BUKAN kondisi "Event hilang" — itu halaman yang sah saat alur VG Coin Supply
+    private fun eventScreenLost(f: Scr): Boolean {
+        if (f.has("keuntungantopup") || f.has("diamondpass")) return false
+        return f.has("topuppertama", "topupsekar", "pilihhero", "bintangkeberuntungan", "penawarankhusus") || (isLobby(f) && !eventOpen(f))
+    }
 
     private fun noteEventLost(why: String, f: Scr) {
         eventLost = true
@@ -2817,23 +2851,92 @@ object Engine {
         if (needPergi) {
             val g = s.exact("pergi")
             if (g != null) {
-                // v15: bersihkan flag TCP sebelum tap Pergi
-                InjectionEngine.clearAdvServerPergiFlag()
-                tapLine(g, "Pergi")
-                // v15: deteksi via TCP — tunggu S→C op=7000859a (AdvServer Pergi ack).
-                // Dari PCAP: ack datang ~77ms setelah C→S 7000849a, ~350ms setelah tap.
-                // Fallback: kalau TCP belum naik tunggu 1500ms saja (cukup untuk navigasi selesai).
+                // v31: coba inject full klaim via TCP (fb98 → 869a → ce95 → 849a).
+                // Konfirmasi via S→C 7000a39c (GenericSuccessAck) atau 7000859a (AdvServerKlaim).
+                // 7000d495 bukan indikator advance server — itu physical server migration (abaikan).
+                InjectionEngine.clearAdvServerKlaimFlag()
+                val fullKlaimInjected = Prefs.viaTcp &&
+                    VpnInjectorManager.hasAdvServerKlaimTemplates() &&
+                    VpnInjectorManager.injectAdvServerKlaimFull()
+                if (!fullKlaimInjected) {
+                    // Template belum lengkap → UI tap untuk trigger + capture template
+                    log("AdvServer klaim via UI tap (template belum ada atau VPN tidak aktif)")
+                    InjectionEngine.clearAdvServerKlaimFlag()
+                    tapLine(g, "Pergi")
+                    // v32 FIX: tunggu advance server panel load, lalu ketuk tombol Klaim.
+                    // Tanpa tap Klaim, 849a tidak pernah dikirim → a39c tidak datang → timeout.
+                    // Poll setiap 500ms hingga 6 dtk — panel bisa muncul antara 1,5–3 detik.
+                    // v33 FIX: tunggu minimal 2 detik sebelum mulai OCR — panel entry masih tampil sebelum navigasi
+                    // selesai; teks "mengklaim" di deskripsi entry panel menyebabkan false match via .find("klaim").
+                    // Pakai .exact() saja (match kata penuh) agar tidak cocok dengan "mengklaim".
+                    sleepMs(2000)
+                    var klaimAdv: Line? = null
+                    val tAdvWait = now()
+                    while (klaimAdv == null && now() - tAdvWait < 6000L) {
+                        sleepMs(500)
+                        var sAdv = cap(R_PANEL)
+                        klaimAdv = sAdv.exact("klaim")
+                        if (klaimAdv == null) {
+                            sAdv = cap(R_EVT)
+                            klaimAdv = sAdv.exact("klaim")
+                        }
+                    }
+                    if (klaimAdv != null) {
+                        log("AdvServer: ketuk Klaim di panel advance server ts=${now()-tAdvWait+2000}ms (mengirim 849a)")
+                        tapLine(klaimAdv, "Klaim (advance server)")
+                        sleepMs(300)
+                    } else {
+                        log("AdvServer: tombol Klaim tidak ditemukan di panel setelah 8 dtk (2 dtk wait + 6 dtk poll)")
+                    }
+                } else {
+                    log("AdvServer klaim dikirim via TCP full flow (fb98→869a→ce95→849a)")
+                }
+                // Tunggu S→C 7000a39c atau 7000859a — konfirmasi klaim advance server.
+                // Timeout 15s (injectAdvServerKlaimFull sudah tunggu internal, ini untuk UI path).
                 var seen = false
                 val t0 = now()
-                while (now() - t0 < 3000L) {
-                    if (InjectionEngine.isAdvServerPergiConfirmed()) {
+                while (now() - t0 < 15000L) {
+                    if (InjectionEngine.isAdvServerKlaimConfirmed()) {
                         seen = true
                         break
                     }
                     Thread.sleep(50)
                 }
-                log(if (seen) "Pergi dikonfirmasi via TCP (7000859a) ts=${now()-t0}ms" else "Pergi timeout, lanjut kembali")
-                back()
+                // v32: kalau TCP inject tapi timeout → fallback ke UI tap + tap Klaim
+                if (!seen && fullKlaimInjected) {
+                    log("AdvServer klaim TCP timeout, fallback ke UI tap")
+                    InjectionEngine.clearAdvServerKlaimFlag()
+                    tapLine(g, "Pergi (fallback UI)")
+                    // v33: sama seperti primary path — 2 dtk wait + exact only
+                    sleepMs(2000)
+                    var klaimAdvFb: Line? = null
+                    val tAdvFbWait = now()
+                    while (klaimAdvFb == null && now() - tAdvFbWait < 6000L) {
+                        sleepMs(500)
+                        var sAdvFb = cap(R_PANEL)
+                        klaimAdvFb = sAdvFb.exact("klaim")
+                        if (klaimAdvFb == null) {
+                            sAdvFb = cap(R_EVT)
+                            klaimAdvFb = sAdvFb.exact("klaim")
+                        }
+                    }
+                    if (klaimAdvFb != null) {
+                        log("AdvServer fallback: ketuk Klaim di panel advance server ts=${now()-tAdvFbWait+2000}ms")
+                        tapLine(klaimAdvFb, "Klaim (advance server fallback)")
+                        sleepMs(300)
+                    } else {
+                        log("AdvServer fallback: tombol Klaim tidak ditemukan di panel setelah 8 dtk")
+                    }
+                    val t1 = now()
+                    while (now() - t1 < 15000L) {
+                        if (InjectionEngine.isAdvServerKlaimConfirmed()) { seen = true; break }
+                        Thread.sleep(50)
+                    }
+                }
+                log(if (seen) "Advance server klaim dikonfirmasi (7000a39c/7000859a) ts=${now()-t0}ms" else "Pergi timeout, lanjut kembali")
+                // v27: pakai backFast() — step wait tidak diperlukan, kita poll OCR sendiri
+                backFast()
+                sleepMs(150) // animasi balik minimal
                 if (!waitEventOpen(3.0)) {
                     log("Kembali dari Pergi, membuka Event lagi")
                     openEvent()

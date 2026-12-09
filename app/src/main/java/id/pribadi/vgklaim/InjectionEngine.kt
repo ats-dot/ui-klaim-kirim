@@ -7,6 +7,8 @@ import android.util.Log
 import com.github.luben.zstd.Zstd
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /*
  * InjectionEngine: intercept dan modifikasi packet MLBB di layer TunProxy.
@@ -93,30 +95,228 @@ object InjectionEngine {
      * Fallback ke 0x0010 kalau belum ada paket yang ditrack.
      */
     fun nextSeq2(): Int {
-        val cur = lastSeq2.get()
-        return if (cur < 0) 0x0010 else (cur + 1) and 0xFFFF
+        // FIX v35: updateAndGet agar lastSeq2 benar-benar naik tiap call.
+        // BUG LAMA: get()+1 tidak pernah store kembali → setiap craft* dapat seq SAMA (S+1) → server reject semua setelah pertama.
+        val before = lastSeq2.get()
+        val next = lastSeq2.updateAndGet { cur ->
+            if (cur < 0) 0x0010 else (cur + 1) and 0xFFFF
+        }
+        AppLog.add("[SEQ2] lastSeq2: 0x${"%04x".format(if (before < 0) -1 else before)} → next: 0x${"%04x".format(next)}")
+        return next
+    }
+
+    // ─── TopUp varint seq tracking (dari C→S paket 01-prefix) ───────────────
+
+    /**
+     * Seq varint terakhir dari C→S paket TopUp/regular (prefix 01).
+     * -1 = belum ada. Diupdate lewat captureClientTemplate() per opcode.
+     * Berbeda dari lastSeq2 yang tracking paket klaim-type (02 01 prefix).
+     */
+    private val lastTopupSeq = AtomicInteger(-1)
+
+    /** Decode varint protobuf (1 atau 2 byte) dari [data] mulai [offset]. -1 jika invalid. */
+    private fun readVarint(data: ByteArray, offset: Int): Int {
+        if (offset >= data.size) return -1
+        val b0 = data[offset].toUByte().toInt()
+        return if (b0 and 0x80 == 0) {
+            b0
+        } else {
+            if (offset + 1 >= data.size) return -1
+            val b1 = data[offset + 1].toUByte().toInt()
+            (b0 and 0x7F) or (b1 shl 7)
+        }
+    }
+
+    private fun trackTopupSeq(data: ByteArray, seqOffset: Int) {
+        val seq = readVarint(data, seqOffset)
+        if (seq >= 0) lastTopupSeq.set(seq)
+    }
+
+    /** Return seq TopUp berikutnya. Fallback 1 kalau belum ada yang ditrack. */
+    fun nextTopupSeq(): Int {
+        // FIX v35: updateAndGet agar lastTopupSeq naik tiap call.
+        // BUG LAMA: get()+1 tidak store kembali → cf63×2 dan a6f9 dapat seq SAMA (T+1) → server reject.
+        val before = lastTopupSeq.get()
+        val next = lastTopupSeq.updateAndGet { cur ->
+            if (cur < 0) 1 else cur + 1
+        }
+        AppLog.add("[SEQ-TOPUP] lastTopupSeq: $before → next: $next (0x${"%04x".format(next)})")
+        return next
+    }
+
+    /** Encode int ke varint protobuf: 1 byte jika < 128, 2 byte jika 128–16383. */
+    fun encodeVarint(value: Int): ByteArray = if (value < 128) {
+        byteArrayOf(value.toByte())
+    } else {
+        byteArrayOf((value and 0x7F or 0x80).toByte(), (value ushr 7).toByte())
+    }
+
+    /**
+     * Patch seq varint di [template] pada [seqOffset] dengan [newSeq].
+     * Handle perubahan panjang varint (1↔2 byte): rebuild array + fix frameLen header.
+     * frameLen header di byte[0..3] (4B BE) = total ukuran paket termasuk header.
+     */
+    fun patchSeqInTemplate(template: ByteArray, seqOffset: Int, newSeq: Int): ByteArray {
+        val oldB0 = template[seqOffset].toUByte().toInt()
+        val oldLen = if (oldB0 and 0x80 == 0) 1 else 2
+        val newBytes = encodeVarint(newSeq)
+        val newLen = newBytes.size
+        val sizeDelta = newLen - oldLen
+
+        // No-op kalau nilai sama persis
+        if (sizeDelta == 0 && template[seqOffset] == newBytes[0] &&
+            (newLen == 1 || template[seqOffset + 1] == newBytes[1])) {
+            return template.copyOf()
+        }
+
+        val result = ByteArray(template.size + sizeDelta)
+        System.arraycopy(template, 0, result, 0, seqOffset)
+        System.arraycopy(newBytes, 0, result, seqOffset, newLen)
+        System.arraycopy(
+            template, seqOffset + oldLen,
+            result, seqOffset + newLen,
+            template.size - seqOffset - oldLen
+        )
+        // Fix frameLen header (bytes 0–3, 4B BE) — harus == total ukuran paket
+        if (sizeDelta != 0) {
+            val newFrameLen = result.size
+            result[0] = (newFrameLen ushr 24).toByte()
+            result[1] = (newFrameLen ushr 16).toByte()
+            result[2] = (newFrameLen ushr  8).toByte()
+            result[3] = (newFrameLen and 0xFF).toByte()
+        }
+        return result
     }
 
     // ─── S→C klaim response watcher ──────────────────────────────────────────
 
-    // Opcode S→C response yang menandakan server memproses klaim request
+    // Opcode S→C response yang menandakan server memproses klaim request.
+    // v31 fix (dari pcap Masukan advance server + TopUp):
+    //   - 7000a7f9 TIDAK ADA di pcap — hapus (spekulasi lama yang salah).
+    //   - 7000a39c = GenericSuccessAck: muncul di KEDUA alur (TopUp dan AdvServer claim success).
+    //   - 7000859a = AdvServerKlaim: response setelah C→S 7000849a (bukan "Pergi" ack).
+    //   - 7000a79c = DiamondCredit: S→C setelah TopUp berhasil (3× untuk 500DM, 565DM, 1000DM).
+    //   - 7000ad9c / 7000b99c = claim ack/data dari advance server.
+    //   - 7000cf95 = ack setelah C→S 7000ce95 server selection.
     private val KLAIM_RESPONSE_OPCODES = mapOf(
         0x7000a19b to "HadiahPembaruan",
         0x7000cf82 to "VgCoinSupply",
         0x7000fb94 to "VerifikasiUsia",
-        0x7000a7f9 to "TopUpKonfirmasi",    // S→C ack setelah C→S 7000a6f9 (beli diamond)
-        0x7000859a to "AdvServerPergi"      // S→C ack setelah C→S 7000849a (tap Pergi advance server)
+        0x7000a39c to "GenericSuccessAck",  // ← SUCCESS DETECTOR: TopUp DAN AdvServer claim
+        0x7000859a to "AdvServerKlaim",     // S→C claim response setelah C→S 7000849a
+        0x7000a79c to "DiamondCredit",      // S→C diamond credited (3×, setelah TopUp)
+        0x7000ad9c to "AdvServerKlaimAck1", // S→C ack #1 setelah claim 849a
+        0x7000b99c to "AdvServerKlaimData", // S→C claim data dari advance server
+        0x7000fc98 to "AdvServerToken",     // S→C token (setelah C→S 7000fb98)
+        0x7000cf95 to "AdvServerSelectAck", // S→C ack setelah C→S 7000ce95 server selection
+        0x7000bcea to "BbcEntityGiftAck",   // S→C ACK setelah C→S 7000bbea — berisi gift_ref
+        0x7000b4ea to "BbcEntityGiftResult" // S→C result setelah C→S 7000b3ea confirm
     )
 
-    /** Set ke true saat S→C op=7000a7f9 (TopUp diamond konfirmasi) diterima */
+    /** Set ke true saat S→C op=7000a39c (GenericSuccessAck) diterima dalam konteks TopUp. */
     val topUpConfirmed = AtomicBoolean(false)
     fun clearTopUpFlag() = topUpConfirmed.set(false)
     fun isTopUpConfirmed() = topUpConfirmed.get()
 
-    /** Set ke true saat S→C op=7000859a (AdvServer Pergi ack) diterima */
-    val advServerPergiConfirmed = AtomicBoolean(false)
-    fun clearAdvServerPergiFlag() = advServerPergiConfirmed.set(false)
-    fun isAdvServerPergiConfirmed() = advServerPergiConfirmed.get()
+    /**
+     * Set ke true saat S→C op=7000a39c (GenericSuccessAck) atau 7000859a (AdvServerKlaim)
+     * diterima setelah C→S 7000849a (klaim advance server) dikirim.
+     * v31: opcode yang benar adalah 7000849a (bukan 7000869a Pergi, bukan 7000d495 switch).
+     */
+    val advServerKlaimConfirmed = AtomicBoolean(false)
+    fun clearAdvServerKlaimFlag() = advServerKlaimConfirmed.set(false)
+    fun isAdvServerKlaimConfirmed() = advServerKlaimConfirmed.get()
+
+    /**
+     * Timestamp (System.currentTimeMillis()) saat C→S 7000849a terakhir dikirim via inject.
+     * 0L = belum pernah dikirim. Dipakai untuk disambiguasi 7000a39c (TopUp vs AdvServer).
+     */
+    val advKlaimSentTime = AtomicLong(0L)
+
+    /**
+     * Timestamp (System.currentTimeMillis()) saat C→S 7000a6f9 (TopUp buy) terakhir dikirim.
+     * 0L = belum pernah. Dipakai untuk disambiguasi 7000a39c (TopUp vs AdvServer).
+     */
+    val topupBuySentTime = AtomicLong(0L)
+
+    /**
+     * v34: Set ke true saat S→C op=7000cf95 (AdvServerSelectAck) diterima setelah C→S 7000ce95 injected.
+     * Dipakai di injectAdvServerKlaimFull() untuk menunggu server konfirmasi selection
+     * sebelum kirim 849a klaim — tanpa wait ini ML freeze karena state server salah.
+     */
+    val cf95SelectAckReceived = AtomicBoolean(false)
+    fun clearCf95Flag() = cf95SelectAckReceived.set(false)
+    fun isCf95Received() = cf95SelectAckReceived.get()
+
+    // ─── v27: Template capture untuk full TCP ────────────────────────────────
+
+    /**
+     * S→C op=7000fc98: advance server token (80 ASCII bytes, base64).
+     * Dicapture dari traffic dan digunakan untuk patch [capturedPergiTemplate].
+     * Token berubah tiap sesi → update setiap kali 7000fc98 diterima.
+     */
+    @Volatile var capturedFc98Token: ByteArray? = null
+        private set
+
+    /**
+     * C→S op=7000869a: "Pergi" advance server.
+     * Dicapture dari traffic MLBB saat user mengetuk Pergi via UI.
+     * Dipakai sebagai template untuk replay TCP — token lama di-patch
+     * dengan [capturedFc98Token] dari sesi aktif sebelum inject.
+     */
+    private val capturedPergiTemplateRef = AtomicReference<ByteArray?>(null)
+    val capturedPergiTemplate: ByteArray? get() = capturedPergiTemplateRef.get()
+    val hasPergiTemplate: Boolean get() = capturedPergiTemplateRef.get() != null
+
+    /**
+     * C→S top-up templates: captured dari traffic MLBB saat user beli diamond via UI.
+     * Dipakai untuk replay TCP sequence (best-effort, bergantung pada sesi aktif).
+     * 7000a19a = open charge; 7000cf63 = charge step (×3); 7000a6f9 = purchase request.
+     */
+    private val capturedTopupOpenRef   = AtomicReference<ByteArray?>(null) // 7000a19a
+    private val capturedTopupChargeRef = AtomicReference<ByteArray?>(null) // 7000cf63
+    private val capturedTopupBuyRef    = AtomicReference<ByteArray?>(null) // 7000a6f9
+    val capturedTopupOpen:   ByteArray? get() = capturedTopupOpenRef.get()
+    val capturedTopupCharge: ByteArray? get() = capturedTopupChargeRef.get()
+    val capturedTopupBuy:    ByteArray? get() = capturedTopupBuyRef.get()
+    val hasTopupTemplates: Boolean
+        get() = capturedTopupOpenRef.get() != null &&
+                capturedTopupChargeRef.get() != null &&
+                capturedTopupBuyRef.get() != null
+
+    /** UID pengirim yang ter-capture dari traffic BBC gift send (op=70009b5e). Long, -1 jika belum ada. */
+    val capturedBbcSenderUid = AtomicLong(-1L)
+
+    /** BBC entity gift state — set saat bcea/b4ea diterima dari server. */
+    val bbcGiftRefReceived    = AtomicBoolean(false)
+    val bbcGiftRef            = AtomicLong(-1L)
+    val bbcGiftResultReceived = AtomicBoolean(false)
+    fun clearBbcGiftState() {
+        bbcGiftRefReceived.set(false)
+        bbcGiftRef.set(-1L)
+        bbcGiftResultReceived.set(false)
+    }
+
+    /**
+     * v31: Advance server templates — capture dari traffic C→S.
+     *
+     * 7000fb98 = auth token request (19B, dikirim bersamaan dengan Pergi).
+     * 7000ce95 = server selection (~100B, berisi daftar 4 IP advance server).
+     *            Dikirim ~2.1s setelah Pergi. BUKAN Play Store IAP.
+     * 7000849a = CLAIM request (23B, klaim-type 02 01 prefix, seq di byte[10-11]).
+     *            Dikirim ~300ms setelah server selection ack (7000cf95).
+     *
+     * Template ce95 dan 849a dipakai untuk injectAdvServerKlaimFull().
+     */
+    private val capturedFb98TemplateRef   = AtomicReference<ByteArray?>(null) // 7000fb98
+    private val capturedCe95TemplateRef   = AtomicReference<ByteArray?>(null) // 7000ce95
+    private val capturedKlaim849aRef      = AtomicReference<ByteArray?>(null) // 7000849a
+    val capturedFb98Template:  ByteArray? get() = capturedFb98TemplateRef.get()
+    val capturedCe95Template:  ByteArray? get() = capturedCe95TemplateRef.get()
+    val capturedKlaim849a:     ByteArray? get() = capturedKlaim849aRef.get()
+    val hasAdvServerKlaimTemplates: Boolean
+        get() = capturedCe95TemplateRef.get() != null &&
+                capturedKlaim849aRef.get() != null
 
     /**
      * Reassembly buffer untuk Zstd bundle yang terfragmentasi lintas TCP reads.
@@ -397,9 +597,351 @@ object InjectionEngine {
         AppLog.add("[INJ] S→C KlaimResp $name op=0x${"%08x".format(opInt)} frameLen=$frameLen offset=$offset | $bodyHex")
         Log.i(TAG, "Klaim response $name op=0x${"%08x".format(opInt)} frameLen=$frameLen")
         when (opInt) {
-            0x7000a7f9 -> topUpConfirmed.set(true)
-            0x7000859a -> advServerPergiConfirmed.set(true)
+            0x7000a39c -> {
+                // GenericSuccessAck: muncul di KEDUA alur.
+                // Disambiguasi via timestamp: opcode mana yang terakhir dikirim?
+                val now = System.currentTimeMillis()
+                val advAge  = advKlaimSentTime.get().let  { if (it > 0) now - it else Long.MAX_VALUE }
+                val topAge  = topupBuySentTime.get().let { if (it > 0) now - it else Long.MAX_VALUE }
+                val WINDOW  = 15_000L  // 15 detik window
+                when {
+                    advAge  <= WINDOW && advAge  <= topAge -> {
+                        advServerKlaimConfirmed.set(true)
+                        AppLog.add("[INJ] 7000a39c → AdvServer CLAIM SUCCESS ✅ (${advAge}ms after 849a)")
+                    }
+                    topAge <= WINDOW -> {
+                        topUpConfirmed.set(true)
+                        AppLog.add("[INJ] 7000a39c → TopUp PURCHASE SUCCESS ✅ (${topAge}ms after a6f9)")
+                    }
+                    else -> {
+                        // Tidak ada inject baru-baru ini — set keduanya untuk safety
+                        advServerKlaimConfirmed.set(true)
+                        topUpConfirmed.set(true)
+                        AppLog.add("[INJ] 7000a39c → SUCCESS (konteks tidak diketahui — set kedua flag)")
+                    }
+                }
+            }
+            0x7000859a -> {
+                // AdvServerKlaim response: spesifik untuk 849a claim, pasti AdvServer
+                advServerKlaimConfirmed.set(true)
+                AppLog.add("[INJ] 7000859a → AdvServer CLAIM CONFIRMED ✅")
+            }
+            0x7000cf95 -> {
+                // v34: AdvServerSelectAck — server konfirmasi ce95 selection
+                // Set flag agar injectAdvServerKlaimFull() bisa lanjut kirim 849a
+                cf95SelectAckReceived.set(true)
+                AppLog.add("[INJ] 7000cf95 → AdvServerSelectAck ✅ — siap kirim 849a klaim")
+            }
+            0x7000a79c -> {
+                AppLog.add("[INJ] 7000a79c → Diamond credited (TopUp)")
+            }
+            0x7000fc98 -> captureAdvServerToken(data, offset + 8, offset + frameLen)
+            0x7000bcea -> {
+                // BBC entity gift ACK — extract gift_ref dari protobuf body field 3 (tag 0x18, varint)
+                val giftRef = extractProtoVarint(data, offset + 8, offset + frameLen, 0x18)
+                if (giftRef >= 0) {
+                    bbcGiftRef.set(giftRef.toLong())
+                    bbcGiftRefReceived.set(true)
+                    AppLog.add("[BBC] 7000bcea ✅ gift_ref=$giftRef")
+                } else {
+                    AppLog.add("[BBC] 7000bcea WARNING: gift_ref tidak ditemukan di body")
+                }
+            }
+            0x7000b4ea -> {
+                bbcGiftResultReceived.set(true)
+                AppLog.add("[BBC] 7000b4ea ✅ BBC entity gift berhasil diterima")
+            }
         }
+    }
+
+    /**
+     * Extract 82-char base64url token dari body S→C op=7000fc98.
+     * Scan untuk 82 consecutive chars yang valid base64url: [A-Za-z0-9+/=_-].
+     * v31 fix: pcap menunjukkan token 82 char (bukan 80) dengan charset base64url
+     * (mengandung '_' 0x5F dan '-' 0x2D — BUKAN standard base64 '+' '/' saja).
+     * Token disimpan ke [capturedFc98Token] untuk referensi (tidak di-patch ke 849a).
+     */
+    private fun captureAdvServerToken(data: ByteArray, bodyStart: Int, bodyEnd: Int) {
+        for (i in bodyStart until bodyEnd - 81) {
+            var ok = true
+            for (j in 0 until 82) {
+                val b = data[i + j].toInt() and 0xFF
+                // Valid base64url: A-Z (41-5A) a-z (61-7A) 0-9 (30-39)
+                //   standard: + (2B) / (2F) = (3D)
+                //   url-safe:  - (2D) _ (5F)
+                if (!((b in 0x41..0x5A) || (b in 0x61..0x7A) || (b in 0x30..0x39) ||
+                      b == 0x2B || b == 0x2F || b == 0x3D || b == 0x2D || b == 0x5F)) {
+                    ok = false; break
+                }
+            }
+            if (ok) {
+                capturedFc98Token = data.copyOfRange(i, i + 82)
+                AppLog.add("[INJ] S→C 7000fc98 AdvServerToken captured (82B base64url) @ body+${i - bodyStart}")
+                return
+            }
+        }
+        AppLog.add("[INJ] S→C 7000fc98 AdvServerToken: token 82B tidak ditemukan (bodyLen=${bodyEnd - bodyStart})")
+    }
+
+    /**
+     * Capture C→S packet template untuk replay TCP (advance server & top-up).
+     * Dipanggil dari processClientPacket() sebelum early-return untuk non-BBC packets.
+     *
+     * v31 changes:
+     *   - Hapus 7000d495 (bukan advance server confirm, itu physical server migration 200+B)
+     *   - Tambah 7000fb98 (auth token request — dikirim bersamaan dengan Pergi)
+     *   - Tambah 7000ce95 (server selection — 4 IP advance server, ~100B)
+     *   - Tambah 7000849a (CLAIM request — klaim-type 02 01, seq di byte[10-11])
+     */
+    private fun captureClientTemplate(opInt: Int, data: ByteArray, len: Int) {
+        when (opInt) {
+            0x7000fb98 -> {
+                // Auth token request (19B) — dikirim game bersamaan dengan Pergi (869a).
+                // Dicapture untuk replay injectAdvServerKlaimFull() headless.
+                capturedFb98TemplateRef.set(data.copyOf(len))
+                AppLog.add("[INJ] C→S 7000fb98 captured: auth token request ${len}B")
+            }
+            0x7000869a -> {
+                // Pergi: KLAIM-TYPE prefix 02 01 di byte[8-9], seq 2-byte BE di byte[10-11].
+                // JANGAN trackTopupSeq — Pergi bukan topup-type (01-prefix)!
+                // lastSeq2 sudah diupdate otomatis oleh trackClientSeq() di MlbbTcpSession.
+                capturedPergiTemplateRef.set(data.copyOf(len))
+                val seqAt1011 = if (len >= 12) ((data[10].toUByte().toInt() shl 8) or data[11].toUByte().toInt()) else -1
+                AppLog.add("[INJ] C→S 7000869a captured: Pergi template ${len}B seq=$seqAt1011 (klaim-type 02 01)")
+            }
+            0x7000ce95 -> {
+                // Server selection (~100B): berisi 4 IP advance server.
+                // Dikirim ~2.1s setelah Pergi (869a). Dicapture untuk replay headless.
+                // BUKAN Play Store IAP — lihat ANALISA.md Section I.
+                // Simpan ulang setiap kali (IP list mungkin berubah antar sesi).
+                capturedCe95TemplateRef.set(data.copyOf(len))
+                AppLog.add("[INJ] C→S 7000ce95 captured: server selection ${len}B (IP list advance server)")
+            }
+            0x7000849a -> {
+                // CLAIM request (23B): klaim-type 02 01 prefix, seq 2-byte BE di byte[10-11].
+                // Dikirim ~300ms setelah server selection ack (7000cf95).
+                // INI adalah opcode klaim yang benar — bukan 7000869a Pergi.
+                capturedKlaim849aRef.set(data.copyOf(len))
+                val seqAt1011 = if (len >= 12) ((data[10].toUByte().toInt() shl 8) or data[11].toUByte().toInt()) else -1
+                AppLog.add("[INJ] C→S 7000849a captured: CLAIM template ${len}B seq=$seqAt1011 (klaim-type 02 01)")
+            }
+            0x7000d495 -> {
+                // Physical server migration (selalu >200B, berisi 9-10 IP server).
+                // BUKAN advance server confirm — lihat MASALAH_DAN_PERCOBAAN.md Masalah 6.
+                // Hanya log untuk monitoring, TIDAK set flag apapun.
+                AppLog.add("[INJ] C→S 7000d495 seen: physical server migration ${len}B (abaikan — bukan adv server confirm)")
+            }
+            0x7000a19a -> {
+                // Open: prefix 01 01 (extra byte), seq varint di byte 10
+                trackTopupSeq(data, 10)
+                capturedTopupOpenRef.set(data.copyOf(len))
+                AppLog.add("[INJ] C→S 7000a19a captured: TopUp Open ${len}B seq=${lastTopupSeq.get()}")
+            }
+            0x7000cf63 -> {
+                // Charge: prefix 01, seq varint di byte 9
+                // Simpan HANYA yang pertama — charge ke-2/3/4 punya seq counter berbeda
+                // dan lebih tidak standar (charge ke-4 mengandung "NULL"). Charge ke-1
+                // adalah yang paling bersih dan aman untuk direplay.
+                trackTopupSeq(data, 9)
+                if (capturedTopupChargeRef.get() == null) {
+                    capturedTopupChargeRef.set(data.copyOf(len))
+                    AppLog.add("[INJ] C→S 7000cf63 captured: Charge template ${len}B seq=${lastTopupSeq.get()} (first)")
+                }
+            }
+            0x7000a6f9 -> {
+                // Buy: prefix 01, seq varint di byte 9
+                trackTopupSeq(data, 9)
+                capturedTopupBuyRef.set(data.copyOf(len))
+                AppLog.add("[INJ] C→S 7000a6f9 captured: TopUp Buy ${len}B seq=${lastTopupSeq.get()}")
+            }
+        }
+    }
+
+    /**
+     * Craft packet Pergi (7000869a) untuk replay TCP injection.
+     * Ambil [capturedPergiTemplate], patch token lama dengan [capturedFc98Token]
+     * dari sesi aktif (kalau ada dan ditemukan dalam template).
+     * Return null kalau template belum dicapture.
+     *
+     * Strategi patch: scan template untuk 82 consecutive base64url chars → replace.
+     * Kalau token tidak ditemukan atau [capturedFc98Token] null: replay as-is (best effort).
+     * Note: 7000869a hanya 17B — biasanya tidak mengandung token; patch as-is saja.
+     */
+    fun craftPergiReplay(): ByteArray? {
+        val template = capturedPergiTemplateRef.get() ?: return null
+        val newToken = capturedFc98Token
+        val result = template.copyOf()
+        if (newToken != null && newToken.size == 82) {
+            val tokenOffset = findBase64Token(result, 8)
+            if (tokenOffset >= 0) {
+                System.arraycopy(newToken, 0, result, tokenOffset, 82)
+                AppLog.add("[INJ] Pergi replay: token 82B patched @ offset $tokenOffset")
+            } else {
+                AppLog.add("[INJ] Pergi replay: token 82B tidak ditemukan di template (normal — 869a hanya 17B), replay as-is")
+            }
+        } else {
+            AppLog.add("[INJ] Pergi replay: capturedFc98Token null atau bukan 82B, replay as-is")
+        }
+        // Patch seq klaim-type (2-byte BE) di byte[10-11].
+        // Pergi adalah klaim-type (02 01 prefix) — BUKAN varint/topup-type.
+        // patchSeqInTemplate() TIDAK dipakai di sini (itu untuk varint TopUp-type).
+        if (result.size >= 12) {
+            val newSeq = nextSeq2()
+            result[10] = ((newSeq shr 8) and 0xFF).toByte()
+            result[11] = (newSeq and 0xFF).toByte()
+            AppLog.add("[INJ] Pergi replay: seq patched bytes[10-11] = $newSeq (0x${"%04x".format(newSeq)}) klaim-type BE")
+        }
+        return result
+    }
+
+    /**
+     * Craft packet KLAIM (7000849a) untuk replay TCP injection.
+     * Ambil [capturedKlaim849a] template, patch seq di byte[10-11] seperti craftPergiReplay().
+     * Return null kalau template belum dicapture.
+     *
+     * 7000849a adalah klaim-type (02 01 prefix, 23B total).
+     * TIDAK ada token yang perlu di-patch — cukup update seq.
+     * Ini adalah opcode klaim NYATA untuk advance server (bukan 7000869a Pergi).
+     */
+    fun craftKlaim849aReplay(): ByteArray? {
+        val template = capturedKlaim849aRef.get() ?: return null
+        val result = template.copyOf()
+        if (result.size >= 12) {
+            val newSeq = nextSeq2()
+            result[10] = ((newSeq shr 8) and 0xFF).toByte()
+            result[11] = (newSeq and 0xFF).toByte()
+            AppLog.add("[INJ] Klaim849a replay: seq patched bytes[10-11] = $newSeq (0x${"%04x".format(newSeq)}) klaim-type BE")
+        }
+        return result
+    }
+
+    /**
+     * v34: craft ce95 dengan seq terbaru (klaim-type, bytes[10-11] 2-byte big-endian).
+     *
+     * BUG LAMA: svc.injectRaw(ce95Template) mengirim template mentah dengan seq STALE
+     * dari sesi sebelumnya. Server melihat seq duplikat/mundur → kirim error response
+     * → MLBB freeze, semua operasi gagal (klaim, topup, advance server).
+     *
+     * FIX v34: patch bytes[10-11] dengan nextSeq2() sebelum inject, sama persis dengan
+     * craftPergiReplay() dan craftKlaim849aReplay().
+     */
+    fun craftCe95Replay(): ByteArray? {
+        val template = capturedCe95TemplateRef.get() ?: return null
+        val result = template.copyOf()
+        if (result.size >= 12) {
+            val newSeq = nextSeq2()
+            result[10] = ((newSeq shr 8) and 0xFF).toByte()
+            result[11] = (newSeq and 0xFF).toByte()
+            AppLog.add("[INJ] Ce95 replay: seq patched bytes[10-11] = $newSeq (0x${"%04x".format(newSeq)}) klaim-type BE")
+        }
+        return result
+    }
+
+    /**
+     * v34: craft cf63 charge dengan seq terbaru (topup-type, varint bytes[9-10]).
+     *
+     * BUG LAMA: svc.inject(charge) hanya patch byte[10] satu byte (dari lastAppSeq counter
+     * MlbbTcpSession) — SALAH untuk topup-type yang pakai varint 2-byte di bytes[9-10].
+     * Byte[9] tidak pernah diupdate → stale high byte → seq salah → server reject → ML freeze.
+     *
+     * FIX v34: pakai patchSeqInTemplate(offset=9) untuk patch varint bytes[9-10] dengan benar,
+     * lalu kirim via injectRaw() (bukan inject() lama).
+     */
+    fun craftChargeReplay(): ByteArray? {
+        val template = capturedTopupChargeRef.get() ?: return null
+        val newSeq = nextTopupSeq()
+        val patched = patchSeqInTemplate(template, 9, newSeq)
+        AppLog.add("[INJ] Charge replay: seq patched varint[9-10] = $newSeq (0x${"%04x".format(newSeq)}) topup-type")
+        return patched
+    }
+
+    // ─── BBC entity gift craft ────────────────────────────────────────────
+
+    /**
+     * Craft packet 7000bbea — BBC entity gift setup.
+     * body protobuf: 08 [uid_penerima varint] 10 [item_type varint] 18 [qty varint]
+     */
+    fun craftBbcSetup(receiverUid: Long, itemType: Int, qty: Int): ByteArray {
+        val body = encodeProtoField(1, receiverUid) +
+                   encodeProtoField(2, itemType.toLong()) +
+                   encodeProtoField(3, qty.toLong())
+        return buildBbcFrame(0x7000bbea.toInt(), body)
+    }
+
+    /**
+     * Craft packet 7000b3ea — BBC entity gift confirm.
+     * body protobuf: 08 [uid_pengirim] 10 [uid_penerima] 18 [gift_ref] 20 [item_type] 28 [qty]
+     */
+    fun craftBbcConfirm(senderUid: Long, receiverUid: Long, giftRef: Long, itemType: Int, qty: Int): ByteArray {
+        val body = encodeProtoField(1, senderUid) +
+                   encodeProtoField(2, receiverUid) +
+                   encodeProtoField(3, giftRef) +
+                   encodeProtoField(4, itemType.toLong()) +
+                   encodeProtoField(5, qty.toLong())
+        return buildBbcFrame(0x7000b3ea.toInt(), body)
+    }
+
+    private fun buildBbcFrame(opcode: Int, body: ByteArray): ByteArray {
+        val totalLen = 8 + body.size + 2  // 4B len + 4B opcode + body + 2B 80 80 terminator
+        val frame = ByteArray(totalLen)
+        frame[0] = (totalLen ushr 24).toByte()
+        frame[1] = (totalLen ushr 16).toByte()
+        frame[2] = (totalLen ushr  8).toByte()
+        frame[3] = (totalLen and 0xFF).toByte()
+        frame[4] = (opcode ushr 24).toByte()
+        frame[5] = (opcode ushr 16).toByte()
+        frame[6] = (opcode ushr  8).toByte()
+        frame[7] = (opcode and 0xFF).toByte()
+        System.arraycopy(body, 0, frame, 8, body.size)
+        frame[totalLen - 2] = 0x80.toByte()
+        frame[totalLen - 1] = 0x80.toByte()
+        return frame
+    }
+
+    /** Encode satu protobuf field (wire type 0 varint): tag + value. */
+    private fun encodeProtoField(fieldNum: Int, value: Long): ByteArray =
+        encodeULongVarint((fieldNum * 8).toLong()) + encodeULongVarint(value)
+
+    /** Encode unsigned long sebagai protobuf varint (little-endian 7-bit groups). */
+    private fun encodeULongVarint(value: Long): ByteArray {
+        var v = value
+        val bytes = mutableListOf<Byte>()
+        while (v and 0x7FL.inv() != 0L) {
+            bytes.add(((v and 0x7F) or 0x80).toByte())
+            v = v ushr 7
+        }
+        bytes.add(v.toByte())
+        return bytes.toByteArray()
+    }
+
+    // Scan protobuf body data dalam rentang start..end untuk field tag byte yang cocok dengan 'tag',
+    // return varint yang langsung mengikutinya, atau -1 jika tidak ditemukan.
+    private fun extractProtoVarint(data: ByteArray, start: Int, end: Int, tag: Int): Int {
+        var pos = start
+        while (pos < end - 1) {
+            if (data[pos].toInt() and 0xFF == tag) {
+                return readVarint(data, pos + 1)
+            }
+            pos++
+        }
+        return -1
+    }
+
+    /** Scan [data] mulai [startOffset] untuk 82 consecutive valid base64url bytes. Return offset atau -1. */
+    private fun findBase64Token(data: ByteArray, startOffset: Int): Int {
+        for (i in startOffset until data.size - 81) {
+            var ok = true
+            for (j in 0 until 82) {
+                val b = data[i + j].toInt() and 0xFF
+                // base64url: A-Z a-z 0-9 + / = - _
+                if (!((b in 0x41..0x5A) || (b in 0x61..0x7A) || (b in 0x30..0x39) ||
+                      b == 0x2B || b == 0x2F || b == 0x3D || b == 0x2D || b == 0x5F)) {
+                    ok = false; break
+                }
+            }
+            if (ok) return i
+        }
+        return -1
     }
 
     // ─── Stats ────────────────────────────────────────────────────────────
@@ -429,6 +971,13 @@ object InjectionEngine {
         val opHex = data.slice(4..7).joinToString("") { "%02x".format(it) }
         val hexPrev = data.take(16).joinToString(" ") { "%02x".format(it) }
         AppLog.add("[INJ] TCP pkt len=$len op=$opHex | $hexPrev")
+
+        // v27: Capture C→S templates sebelum early-return (advance server & top-up)
+        val opInt4 = ((data[4].toUByte().toInt() shl 24) or
+                      (data[5].toUByte().toInt() shl 16) or
+                      (data[6].toUByte().toInt() shl  8) or
+                       data[7].toUByte().toInt())
+        captureClientTemplate(opInt4, data, len)
 
         // Cek opcode di byte 4–7
         if (!matchOpcode(data, OPCODE_BBC_GIFT_SEND)) return data.copyOf(len)
@@ -480,6 +1029,7 @@ object InjectionEngine {
         if (senderTagIdx >= 0 && senderTagIdx + 2 + ID_LEN <= bodyEnd) {
             val senderId = String(data, senderTagIdx + 2, ID_LEN, Charsets.US_ASCII)
             AppLog.add("[INJ] Sender: $senderId | Original receiver: $originalId → Inject: $target")
+            senderId.toLongOrNull()?.let { capturedBbcSenderUid.set(it) }
         } else {
             AppLog.add("[INJ] Original receiver: $originalId → Inject: $target")
         }
@@ -544,5 +1094,33 @@ object InjectionEngine {
         injectCount = 0
         skipCount = 0
         lastSeq2.set(-1)
+        lastTopupSeq.set(-1)
+    }
+
+    /**
+     * v29: Clear semua template saat TCP session baru dimulai (RST / reconnect).
+     *
+     * Bug di v28: template dari session-1 tetap tersimpan saat MLBB switch server
+     * (RST + new TCP). Session-2 punya seq counter yang dimulai dari awal (~7),
+     * sedangkan template Buy dari session-1 punya seq ~401. Server menolak Buy
+     * dengan "Parameter protokol Error (-2)".
+     *
+     * Fix: clear semua template + reset lastTopupSeq setiap kali session TCP ditutup.
+     * Template baru akan dicapture di session-2 saat MLBB buka layar top-up.
+     *
+     * Dipanggil dari MlbbTcpSession.close() — terjadi pada RST, FIN, atau exception.
+     */
+    fun clearAllTemplates() {
+        capturedPergiTemplateRef.set(null)
+        capturedFb98TemplateRef.set(null)
+        capturedCe95TemplateRef.set(null)
+        capturedKlaim849aRef.set(null)
+        capturedTopupOpenRef.set(null)
+        capturedTopupChargeRef.set(null)
+        capturedTopupBuyRef.set(null)
+        lastTopupSeq.set(-1)
+        advKlaimSentTime.set(0L)
+        topupBuySentTime.set(0L)
+        AppLog.add("[INJ] v31: Templates cleared (TCP session closed → menunggu capture baru)")
     }
 }

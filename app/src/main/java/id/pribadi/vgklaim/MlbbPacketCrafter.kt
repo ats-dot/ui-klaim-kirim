@@ -329,6 +329,47 @@ object MlbbPacketCrafter {
         return be32(8 + body.size) + be32(0x7000fa94.toInt()) + body
     }
 
+    // ─── TopUp PURCHASE REQUEST (PCAP-confirmed Dec 2026) ───────────────────────
+
+    /**
+     * PURCHASE REQUEST (7000a6f9) — raw craft dari pcap-confirmed body structure.
+     * Dikonfirmasi dari PKT 176, topup.pcap (C→S, 47B total, t=4885ms).
+     *
+     * Body structure:
+     *   [01 01][seqno:varint][45][innerLen:1B][70 00][token:4B][sku:ASCII][02 02][80 80]
+     *   innerLen = 9 + sku.length  (self-inclusive: 1-byte self + 2 bytes "70 00" + 4 token + sku.size + 2 "02 02")
+     *   totalLen = 8 + body.size   (totalLen mencakup dirinya sendiri — format standar MLBB)
+     *
+     * Charge token: CLIENT-GENERATED random nonce (confirmed pcap — pertama muncul di C→S PKT 176,
+     * di-echo server 40.9ms kemudian di S→C PKT 181 sebagai opc=7000a7f9).
+     * Server kemungkinan accept token APAPUN — pending test dengan token 00 00 00 00.
+     *
+     * Contoh dari pcap (sku="com.moonton.diamond_500", seqno=539):
+     *   seqVarint = 9b 04, innerLen = 32 = 0x20 (9+23), token = fd 42 41 17
+     *   raw: 00 00 00 2f 70 00 a6 f9 01 01 9b 04 45 20 70 00 fd 42 41 17 [23-byte sku] 02 02 80 80
+     *
+     * @param seqno  Varint sequence number dari InjectionEngine.nextTopupSeq()
+     * @param sku    SKU string, e.g. "com.moonton.diamond_500"
+     * @param token  4-byte charge nonce (default: random, atau pakai captured value)
+     */
+    fun craftTopupBuyRaw(
+        seqno: Int,
+        sku: String = "com.moonton.diamond_500",
+        token: ByteArray = ByteArray(4).also { java.util.Random().nextBytes(it) }
+    ): ByteArray {
+        require(token.size == 4) { "token must be exactly 4 bytes" }
+        val skuBytes  = sku.toByteArray(Charsets.US_ASCII)
+        val innerLen  = (9 + skuBytes.size).toByte()       // 9 = 1(self) + 2(70 00) + 4(token) + 2(02 02)
+        val seqVarint = encodeVarint(seqno.toLong())
+        val body = byteArrayOf(0x01, 0x01) +
+                   seqVarint +
+                   byteArrayOf(0x45, innerLen, 0x70, 0x00) +
+                   token +
+                   skuBytes +
+                   byteArrayOf(0x02, 0x02, 0x80.toByte(), 0x80.toByte())
+        return be32(8 + body.size) + be32(0x7000a6f9.toInt()) + body
+    }
+
     private fun be32(v: Int): ByteArray = byteArrayOf(
         (v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte()
     )

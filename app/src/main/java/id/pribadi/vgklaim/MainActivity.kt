@@ -1307,6 +1307,11 @@ class MainActivity : Activity() {
 
     /** Pastikan VPN aktif, lalu lanjut begin. Kalau perlu izin, minta dulu. */
     private fun ensureVpnThenBegin(mode: Int) {
+        // VPN off: lewati VPN sepenuhnya, langsung ke proses klaim/kirim
+        if (Prefs.vpnOff) {
+            beginInternal(mode)
+            return
+        }
         if (VpnInjectorManager.isRunning()) {
             beginInternal(mode)
             return
@@ -1548,6 +1553,8 @@ class MainActivity : Activity() {
                     switchRow("Lewati server di atas posisi sekarang", { Prefs.skipAbove }, { Prefs.skipAbove = it }), divider(),
                     switchRow("Titik melayang saat klaim", { Prefs.dotAuto }, { Prefs.dotAuto = it }), divider(),
                     switchRow("Klaim Verifikasi Usia", { Prefs.claimAge }, { Prefs.claimAge = it }), divider(),
+                    switchRow("Vpn", { !Prefs.vpnOff }, { Prefs.vpnOff = !it }), divider(),
+                    switchRow("Tcp", { Prefs.viaTcp }, { Prefs.viaTcp = it }), divider(),
                     row("Rentang server", rb)
                 )
             ), lpw(0, 18)

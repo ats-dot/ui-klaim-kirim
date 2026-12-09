@@ -494,6 +494,19 @@ class MlbbVpnService : VpnService() {
     }
 
     /**
+     * Find an established TCP session connected to [subnetAddr]/[maskBits].
+     * Used to find the BBC entity gift session (158.140.170.0/24).
+     * [subnetAddr] adalah Int signed Kotlin, e.g. 0x9E8CAA00.toInt() untuk 158.140.170.0
+     */
+    fun findSessionByServerSubnet(subnetAddr: Int, maskBits: Int): MlbbTcpSession? {
+        val mask = if (maskBits >= 32) -1 else (-1 shl (32 - maskBits))
+        val subnet = subnetAddr and mask
+        return sessions.values.firstOrNull { sess ->
+            sess.isEstablished() && (sess.serverIp and mask) == subnet
+        }
+    }
+
+    /**
      * Poll sampai ada sesi game-port (10003) yang ESTABLISHED, atau timeout.
      * Dipanggil dari KlaimTCP sebelum inject agar tidak gagal race.
      */

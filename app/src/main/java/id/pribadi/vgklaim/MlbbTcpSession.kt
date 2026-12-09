@@ -158,8 +158,15 @@ class MlbbTcpSession(
         val out = serverOut ?: return false
         return try {
             synchronized(out) { out.write(pkt) }
-            pendingSeqBump += 1
-            Log.i(TAG, "injectRaw ${pkt.size}B port=$mlbbPort (pendingBump=$pendingSeqBump)")
+            // FIX v35: hanya bump untuk klaim-type (02 01 prefix di byte[8-9]).
+            // BUG LAMA: bump naik untuk SEMUA inject termasuk topup non-klaim-type (a19a, cf63, a6f9) →
+            // setelah topup inject (4 paket), pendingSeqBump=4 → MLBB klaim-type berikutnya seq naik 4 → server disconnect game.
+            if (pkt.size >= 10 && pkt[8] == 0x02.toByte() && pkt[9] == 0x01.toByte()) {
+                pendingSeqBump += 1
+                Log.i(TAG, "injectRaw klaim-type ${pkt.size}B port=$mlbbPort (pendingBump=$pendingSeqBump)")
+            } else {
+                Log.i(TAG, "injectRaw non-klaim ${pkt.size}B port=$mlbbPort (pendingBump unchanged=$pendingSeqBump)")
+            }
             true
         } catch (e: IOException) {
             Log.e(TAG, "injectRaw write failed: $e")
@@ -542,12 +549,22 @@ class MlbbTcpSession(
         val pktLen = readInt32(payload, 0)
         if (pktLen < 14 || pktLen > MAX_MLBB_PKT) return payload
 
-        val appSeq = payload[10].toUByte().toInt()
         val bump = pendingSeqBump
         if (bump > 0) {
-            payload[10] = ((appSeq + bump) and 0xFF).toByte()
-            pendingSeqBump = 0
-            Log.d(TAG, "appSeq bumped $appSeq → ${(appSeq+bump) and 0xFF} (+$bump)")
+            val b8 = payload[8].toUByte().toInt()
+            val b9 = payload[9].toUByte().toInt()
+            if (b8 == 0x02 && b9 == 0x01) {
+                // FIX v35: bump hanya untuk klaim-type (02 01) dan patch 2-byte BE [10-11] bukan 1 byte.
+                // BUG LAMA: (1) bump dikonsumsi oleh paket non-klaim-type (topup, telemetry) → klaim-type berikutnya tidak di-bump → collision.
+                // BUG LAMA: (2) patch hanya byte[10] → seq result salah (e.g. 0x2045+1 → 0x2145, harusnya 0x2046).
+                val curSeq = ((payload[10].toUByte().toInt() shl 8) or payload[11].toUByte().toInt())
+                val newSeq = (curSeq + bump) and 0xFFFF
+                payload[10] = ((newSeq shr 8) and 0xFF).toByte()
+                payload[11] = (newSeq and 0xFF).toByte()
+                pendingSeqBump = 0
+                Log.d(TAG, "klaim-type seq bumped 0x${"%04x".format(curSeq)} → 0x${"%04x".format(newSeq)} (+$bump)")
+            }
+            // non-klaim-type: pendingSeqBump tetap, tunggu paket klaim-type berikutnya
         }
         lastAppSeq.set(payload[10].toUByte().toInt())
         // Notify InjectionEngine tentang seq 2-byte terbaru untuk crafting klaim paket
@@ -604,6 +621,9 @@ class MlbbTcpSession(
         state = State.CLOSED
         try { serverSocket?.close() } catch (_: Exception) {}
         AppLog.add("[VPN] Sesi port=$mlbbPort TUTUP: $reason")
+        // v29: template capture dari session lama tidak valid di session baru.
+        // Clear di sini supaya session berikutnya capture fresh templates.
+        InjectionEngine.clearAllTemplates()
         onClosed()
         Log.d(TAG, "Session closed port=$mlbbPort reason=$reason")
     }

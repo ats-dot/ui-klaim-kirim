@@ -106,6 +106,239 @@ object VpnInjectorManager {
         }
     }
 
+    // ─── v27: Full TCP injection (advance server Pergi + top-up) ─────────
+
+    /**
+     * Inject Pergi advance server via TCP (tanpa UI tap).
+     * Menggunakan template yang dicapture dari traffic MLBB sebelumnya,
+     * dengan token lama di-patch dengan token sesi aktif (capturedFc98Token).
+     * Return false kalau template belum ada → caller harus fallback ke UI tap.
+     */
+    fun injectAdvServerPergi(): Boolean {
+        val svc = guardService() ?: return false
+        val pkt = InjectionEngine.craftPergiReplay()
+        if (pkt == null) {
+            AppLog.add("[INJ] AdvServer Pergi TCP: template belum ada, butuh UI tap dulu")
+            return false
+        }
+        return svc.inject(pkt).also { ok ->
+            AppLog.add("[INJ] AdvServer Pergi TCP inject → ${if (ok) "OK" else "GAGAL"}")
+        }
+    }
+
+    /** True kalau template Pergi sudah dicapture (siap untuk TCP injection). */
+    fun hasAdvServerPergiTemplate(): Boolean = InjectionEngine.hasPergiTemplate
+
+    /**
+     * Inject top-up sequence via TCP (tanpa UI navigasi).
+     * Sequence: 7000a19a → 7000cf63×3 → 7000a6f9.
+     * Best effort — bergantung pada template dari sesi yang sama/sebelumnya.
+     * Return false kalau template belum lengkap.
+     * PERINGATAN: 7000a6f9 adalah "purchase request" — hanya panggil 1× per sesi.
+     */
+    /**
+     * Full TCP path: inject Open + Charge×4 + Buy tanpa UI.
+     * Butuh semua 3 template (open, charge, buy). Gunakan saat skip UI top-up sepenuhnya.
+     * PCAP menunjukkan 4 Charge packets sebelum Buy.
+     */
+    fun injectTopupSequence(): Boolean {
+        val svc = guardService() ?: return false
+        val open   = InjectionEngine.capturedTopupOpen
+        val charge = InjectionEngine.capturedTopupCharge
+        val buy    = InjectionEngine.capturedTopupBuy
+        if (open == null || charge == null || buy == null) {
+            AppLog.add("[INJ] TopUp TCP: template belum lengkap (open=${open != null} charge=${charge != null} buy=${buy != null})")
+            return false
+        }
+        // Buka inject log file untuk sesi ini
+        Engine.app?.let { AppLog.startFileSession(it, "Topup_Diamond") }
+        // v34 FIX: 7000cf63 ×2 bukan ×4 (sesuai pcap). ×4 membuat server state salah → ML freeze.
+        // v34 FIX: gunakan craftChargeReplay() + injectRaw() bukan inject() lama.
+        //   inject() hanya patch byte[10] — salah untuk topup-type varint bytes[9-10].
+        AppLog.add("[INJ] TopUp TCP sequence: 7000a19a → 7000cf63×2 → 7000a6f9")
+        // FIX v37: patch a19a seq di byte[10] sebelum inject.
+        // a19a prefix adalah 01 01 (extra byte vs cf63/a6f9 yang prefix 01 saja) → seq di byte[10], bukan [9].
+        val openSeq = InjectionEngine.nextTopupSeq()
+        val openPatched = InjectionEngine.patchSeqInTemplate(open, 10, openSeq)
+        AppLog.add("[INJ] TopUp Open (a19a) seq patched → $openSeq (0x${"%04x".format(openSeq)})")
+        if (!svc.injectRaw(openPatched)) {
+            AppLog.add("[INJ] TopUp 7000a19a GAGAL")
+            AppLog.endFileSession()
+            return false
+        }
+        Thread.sleep(120)
+        for (i in 1..2) {
+            val chargePkt = InjectionEngine.craftChargeReplay()
+            if (chargePkt == null || !svc.injectRaw(chargePkt)) {
+                AppLog.add("[INJ] TopUp 7000cf63 #$i GAGAL")
+                AppLog.endFileSession()
+                return false
+            }
+            Thread.sleep(80)
+        }
+        Thread.sleep(200)
+        // v29: patch seq di Buy sebelum kirim — hindari seq stale yang ditolak server.
+        // nextTopupSeq() return lastTopupSeq+1 (dari tracking real-time Buy/Charge/Open).
+        val buySeq = InjectionEngine.nextTopupSeq()
+        val buyPatched = InjectionEngine.patchSeqInTemplate(buy, 9, buySeq)
+        AppLog.add("[INJ] TopUp Buy seq patched → $buySeq (0x${"%04x".format(buySeq)})")
+        if (!svc.injectRaw(buyPatched)) {
+            AppLog.add("[INJ] TopUp 7000a6f9 GAGAL")
+            AppLog.endFileSession()
+            return false
+        }
+        InjectionEngine.topupBuySentTime.set(System.currentTimeMillis())
+        AppLog.add("[INJ] TopUp TCP sequence injected — menunggu 7000a39c...")
+        AppLog.endFileSession()
+        return true
+    }
+
+    /**
+     * Hybrid path: inject Charge×4 + Buy saja — UI sudah kirim Open (7000a19a) alami.
+     * Jangan inject Open lagi — server akan menerima 2x Open kalau inject ulang.
+     * Butuh hanya template charge dan buy.
+     */
+    fun injectTopupConfirm(): Boolean {
+        val svc    = guardService() ?: return false
+        val charge = InjectionEngine.capturedTopupCharge
+        val buy    = InjectionEngine.capturedTopupBuy
+        if (charge == null || buy == null) {
+            AppLog.add("[INJ] TopUp Confirm TCP: template belum ada (charge=${charge != null} buy=${buy != null})")
+            return false
+        }
+        // Buka inject log file untuk sesi ini
+        Engine.app?.let { AppLog.startFileSession(it, "Topup_Confirm") }
+        // v34 FIX: 7000cf63 ×2 bukan ×4 (sesuai pcap). ×4 membuat server state salah → ML freeze.
+        // v34 FIX: gunakan craftChargeReplay() + injectRaw() bukan inject() lama.
+        AppLog.add("[INJ] TopUp Confirm TCP: 7000cf63×2 → 7000a6f9")
+        for (i in 1..2) {
+            val chargePkt = InjectionEngine.craftChargeReplay()
+            if (chargePkt == null || !svc.injectRaw(chargePkt)) {
+                AppLog.add("[INJ] TopUp 7000cf63 #$i GAGAL")
+                AppLog.endFileSession()
+                return false
+            }
+            Thread.sleep(80)
+        }
+        Thread.sleep(200)
+        // v29: patch seq di Buy sebelum kirim
+        val buySeq = InjectionEngine.nextTopupSeq()
+        val buyPatched = InjectionEngine.patchSeqInTemplate(buy, 9, buySeq)
+        AppLog.add("[INJ] TopUp Confirm Buy seq patched → $buySeq (0x${"%04x".format(buySeq)})")
+        if (!svc.injectRaw(buyPatched)) {
+            AppLog.add("[INJ] TopUp 7000a6f9 GAGAL")
+            AppLog.endFileSession()
+            return false
+        }
+        InjectionEngine.topupBuySentTime.set(System.currentTimeMillis())
+        AppLog.add("[INJ] TopUp Confirm TCP injected — menunggu 7000a39c...")
+        AppLog.endFileSession()
+        return true
+    }
+
+    /** True kalau semua template top-up sudah dicapture (untuk full TCP path tanpa UI). */
+    fun hasTopupTemplates(): Boolean = InjectionEngine.hasTopupTemplates
+
+    /** True kalau template charge+buy sudah dicapture (untuk hybrid path: UI buka layar, TCP konfirmasi). */
+    fun hasTopupConfirmTemplates(): Boolean =
+        InjectionEngine.capturedTopupCharge != null &&
+        InjectionEngine.capturedTopupBuy    != null
+
+    /** True kalau template ce95 + 849a sudah dicapture (cukup untuk full headless advance server klaim). */
+    fun hasAdvServerKlaimTemplates(): Boolean = InjectionEngine.hasAdvServerKlaimTemplates
+
+    /**
+     * Full headless advance server claim via TCP injection.
+     * Flow: [fb98] → [869a Pergi] → sleep 2.5s → [ce95 server selection] → sleep 200ms → [849a KLAIM]
+     * Nunggu konfirmasi dari 7000a39c atau 7000859a (maks 15 detik).
+     * Memanggil [onResult] dengan string status di akhir flow.
+     * Return false kalau template belum siap.
+     */
+    fun injectAdvServerKlaimFull(onResult: ((String) -> Unit)? = null): Boolean {
+        val svc = guardService() ?: return false
+        val ce95Template   = InjectionEngine.capturedCe95Template
+        val klaim849aTemplate = InjectionEngine.capturedKlaim849a
+        if (ce95Template == null) {
+            AppLog.add("[INJ] AdvServer Klaim: template ce95 belum ada — perlu tap advance server via UI dulu")
+            onResult?.invoke("Template ce95 belum ada")
+            return false
+        }
+        if (klaim849aTemplate == null) {
+            AppLog.add("[INJ] AdvServer Klaim: template 849a belum ada — perlu tap advance server via UI dulu")
+            onResult?.invoke("Template 849a belum ada")
+            return false
+        }
+        InjectionEngine.clearAdvServerKlaimFlag()
+        InjectionEngine.advKlaimSentTime.set(0L)
+        // Buka inject log file untuk sesi ini
+        Engine.app?.let { AppLog.startFileSession(it, "AdvServer_Klaim") }
+        Thread {
+            AppLog.add("[INJ] AdvServer Klaim full TCP mulai...")
+            val fb98 = InjectionEngine.capturedFb98Template
+            if (fb98 != null) {
+                svc.injectRaw(fb98)
+                AppLog.add("[INJ] 7000fb98 auth token request injected")
+                Thread.sleep(100)
+            }
+            val pergiPkt = InjectionEngine.craftPergiReplay()
+            if (pergiPkt != null) {
+                svc.injectRaw(pergiPkt)
+                AppLog.add("[INJ] 7000869a Pergi injected")
+            } else {
+                AppLog.add("[INJ] WARNING: Pergi template null — advance server mungkin gagal tapi lanjut...")
+            }
+            Thread.sleep(2500)
+            // v34 FIX: gunakan craftCe95Replay() bukan ce95Template mentah.
+            // Template stale punya seq lama → server reject → ML freeze.
+            InjectionEngine.clearCf95Flag()
+            val ce95Pkt = InjectionEngine.craftCe95Replay()
+            if (ce95Pkt != null) {
+                svc.injectRaw(ce95Pkt)
+                AppLog.add("[INJ] 7000ce95 server selection injected dengan seq terbaru")
+            } else {
+                AppLog.add("[INJ] WARNING: ce95 template null — advance server mungkin gagal")
+            }
+            // v34 FIX: tunggu cf95 ack (maks 5 detik) sebelum kirim 849a klaim.
+            // BUG LAMA: langsung sleep 200ms lalu kirim 849a — server belum siap → ML freeze.
+            var cf95Waited = 0
+            while (cf95Waited < 5000 && !InjectionEngine.isCf95Received()) {
+                Thread.sleep(100)
+                cf95Waited += 100
+            }
+            if (InjectionEngine.isCf95Received()) {
+                AppLog.add("[INJ] cf95 ack diterima (${cf95Waited}ms) — kirim 849a klaim")
+            } else {
+                AppLog.add("[INJ] WARNING: cf95 tidak datang dalam 5s — kirim 849a tetap (best effort)")
+            }
+            val klaimPkt = InjectionEngine.craftKlaim849aReplay()
+            if (klaimPkt != null) {
+                InjectionEngine.advKlaimSentTime.set(System.currentTimeMillis())
+                svc.injectRaw(klaimPkt)
+                AppLog.add("[INJ] 7000849a KLAIM injected — menunggu 7000a39c atau 7000859a...")
+            } else {
+                AppLog.add("[INJ] GAGAL: template 849a null saat mau inject")
+                onResult?.invoke("GAGAL: template 849a null")
+                AppLog.endFileSession()
+                return@Thread
+            }
+            var waited = 0
+            while (waited < 15_000) {
+                Thread.sleep(500)
+                waited += 500
+                if (InjectionEngine.isAdvServerKlaimConfirmed()) {
+                    AppLog.add("[INJ] AdvServer Klaim SUKSES ✅ (${waited}ms)")
+                    onResult?.invoke("✅ Advance Server Klaim berhasil!")
+                    AppLog.endFileSession()
+                    return@Thread
+                }
+            }
+            AppLog.add("[INJ] AdvServer Klaim TIMEOUT 15s — lihat AppLog")
+            onResult?.invoke("⏳ Timeout — tidak ada respons dari server")
+            AppLog.endFileSession()
+        }.also { it.isDaemon = true }.start()
+        return true
+    }
+
     // ─── Token capture accessors ──────────────────────────────────────────
 
     fun capturedToken(): ByteArray? = MlbbVpnService.capturedSessionToken
@@ -243,6 +476,96 @@ object VpnInjectorManager {
         AppLog.add("[VGK] KlaimTCP selesai: $sent/3 paket terkirim (seq0=${"%04x".format(seq0)})")
         Log.i(TAG, "injectKlaimAll: $sent/3 sent seq0=0x${"%04x".format(seq0)}")
         return sent
+    }
+
+    // ─── BBC Entity Gift via TCP ──────────────────────────────────────────
+
+    /**
+     * Inject BBC entity gift ke penerima [receiverIdStr] secara langsung via TCP.
+     *
+     * Pre-condition:
+     *  1. VPN aktif dan MLBB connect ke server BBC (158.140.170.0/24) → buka menu BBC dulu.
+     *  2. Kirim 1× BBC entity gift manual via MLBB UI → capturedBbcSenderUid ter-capture dari traffic.
+     *
+     * Flow:
+     *  - Kirim 7000bbea (setup) ke BBC session
+     *  - Tunggu 7000bcea ACK dari server (extract gift_ref)
+     *  - Kirim 7000b3ea (confirm) dengan gift_ref
+     *  - Tunggu 7000b4ea result
+     */
+    fun injectBbcEntityGift(receiverIdStr: String, itemType: Int, qty: Int): Boolean {
+        val svc = guardService() ?: return false
+
+        val bbcSession = svc.findSessionByServerSubnet(0x9E8CAA00.toInt(), 24) // 158.140.170.0/24
+        if (bbcSession == null) {
+            AppLog.add("[BBC] Session BBC tidak ditemukan — pastikan buka menu BBC dulu agar MLBB connect ke server BBC")
+            return false
+        }
+
+        val senderUid = InjectionEngine.capturedBbcSenderUid.get()
+        if (senderUid < 0) {
+            AppLog.add("[BBC] Sender UID belum ter-capture — kirim BBC entity gift manual 1× dulu via UI MLBB")
+            return false
+        }
+
+        val receiverUid = receiverIdStr.toLongOrNull()
+        if (receiverUid == null || receiverUid <= 0) {
+            AppLog.add("[BBC] Invalid receiver ID: '$receiverIdStr'")
+            return false
+        }
+
+        Engine.app?.let { AppLog.startFileSession(it, "BBC_Gift") }
+        AppLog.add("[BBC] Inject entity gift → receiver=$receiverIdStr type=$itemType qty=$qty sender=$senderUid")
+
+        Thread {
+            InjectionEngine.clearBbcGiftState()
+
+            // Step 1: kirim setup 7000bbea
+            val setupPkt = InjectionEngine.craftBbcSetup(receiverUid, itemType, qty)
+            if (!bbcSession.injectRaw(setupPkt)) {
+                AppLog.add("[BBC] GAGAL: inject 7000bbea")
+                AppLog.endFileSession()
+                return@Thread
+            }
+            AppLog.add("[BBC] 7000bbea dikirim — menunggu 7000bcea ACK...")
+
+            // Step 2: tunggu bcea ACK (gift_ref)
+            var waited = 0
+            while (waited < 5000 && !InjectionEngine.bbcGiftRefReceived.get()) {
+                Thread.sleep(100); waited += 100
+            }
+            if (!InjectionEngine.bbcGiftRefReceived.get()) {
+                AppLog.add("[BBC] TIMEOUT: 7000bcea tidak diterima dalam 5s")
+                AppLog.endFileSession()
+                return@Thread
+            }
+
+            val giftRef = InjectionEngine.bbcGiftRef.get()
+            AppLog.add("[BBC] 7000bcea ✅ gift_ref=$giftRef — kirim 7000b3ea confirm...")
+
+            // Step 3: kirim confirm 7000b3ea
+            val confirmPkt = InjectionEngine.craftBbcConfirm(senderUid, receiverUid, giftRef, itemType, qty)
+            if (!bbcSession.injectRaw(confirmPkt)) {
+                AppLog.add("[BBC] GAGAL: inject 7000b3ea")
+                AppLog.endFileSession()
+                return@Thread
+            }
+            AppLog.add("[BBC] 7000b3ea dikirim — menunggu 7000b4ea result...")
+
+            // Step 4: tunggu b4ea result
+            waited = 0
+            while (waited < 10000 && !InjectionEngine.bbcGiftResultReceived.get()) {
+                Thread.sleep(200); waited += 200
+            }
+            if (InjectionEngine.bbcGiftResultReceived.get()) {
+                AppLog.add("[BBC] ✅ BBC entity gift SUCCESS!")
+            } else {
+                AppLog.add("[BBC] ⏳ TIMEOUT: 7000b4ea tidak diterima dalam 10s")
+            }
+            AppLog.endFileSession()
+        }.also { it.isDaemon = true }.start()
+
+        return true
     }
 
     // ─── Internal ─────────────────────────────────────────────────────────

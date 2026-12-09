@@ -153,6 +153,19 @@ object Prefs {
         get() = s().getBoolean("topup_claim", false)
         set(v) { s().edit().putBoolean("topup_claim", v).apply() }
 
+    // Matikan VPN TUN interceptor sepenuhnya — semua traffic MLBB lewat normal (tidak lewat TUN).
+    // ON = VPN tidak dijalankan saat Mulai ditekan; kalau VPN sedang jalan, langsung bypass.
+    var vpnOff: Boolean
+        get() = s().getBoolean("vpn_off", false)
+        set(v) { s().edit().putBoolean("vpn_off", v).apply() }
+
+    // Gunakan TCP injection untuk SEMUA aliran TCP MLBB via TUN.
+    // OFF = selalu lewat UI tap (aman, capture template sambil jalan).
+    // ON  = inject via TCP kalau template sudah ada; kalau belum, fallback ke UI tap otomatis.
+    var viaTcp: Boolean
+        get() = s().getBoolean("via_tcp", false)
+        set(v) { s().edit().putBoolean("via_tcp", v).apply() }
+
     var dotAuto: Boolean
         get() = s().getBoolean("dot_auto", true)
         set(v) { s().edit().putBoolean("dot_auto", v).apply() }
